@@ -46,14 +46,15 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "affine",
-    "psutil",
-    # Pinned so "ruff check" uses consistent set of rules
-    "ruff>=0.17,<0.18",
+    "cftime",
+    "gcsfs",
     "hilbertcurve",
     "nbstripout",
+    "psutil",
     "pytest-cov",
     "pytest-xdist",
     "pytest",
+    "ruff>=0.17,<0.18", # Pinned so "ruff check" uses consistent set of rules
 ]
 docs = ["sphinx", "nbsphinx", "sphinx_gallery", "numpydoc"]
 tutorials = [
@@ -91,6 +92,7 @@ include = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["integration: opt-in tests that access user-supplied large or remote datasets"]
 filterwarnings = [
     # These dependencies still use Affine's deprecated multiplication syntax.
     # The warnings are emitted inside the dependencies, not by snail code.
