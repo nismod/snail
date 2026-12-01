@@ -16,32 +16,27 @@ from scipy.special import betaincinv, ndtr
 
 def _mean_one_lognormal(z: numpy.ndarray, cv: float) -> numpy.ndarray:
     """Transform shared normal draws into multipliers with mean one and CV cv."""
-    variance = (
-        numpy.log1p(cv * cv) if cv < 1.0 else 2.0 * numpy.log(numpy.hypot(1.0, cv))
-    )
+    if not numpy.isfinite(cv * cv):
+        raise ValueError("cv is too large")
+    variance = numpy.log1p(cv * cv)
     return numpy.exp(numpy.sqrt(variance) * z - variance / 2.0)
 
 
 def _sample_damage_fraction(
-    mean: numpy.ndarray, z: numpy.ndarray, eta_sd: float
+    mean: numpy.ndarray, z: numpy.ndarray, damage_concentration: float
 ) -> numpy.ndarray:
     """Sample beta marginals with shared ranks and unchanged endpoint means."""
     result = numpy.clip(mean, 0.0, 1.0)
-    if eta_sd == 0:
+    if damage_concentration == 0:
         return result
     interior = (result > 0) & (result < 1)
     probabilities = numpy.broadcast_to(ndtr(z)[:, None], result.shape)[interior]
     mu = result[interior]
-    # At numerical limits the beta tends to a point mass or a Bernoulli.
-    if eta_sd < numpy.sqrt(numpy.finfo(float).eps):
-        return result
-    if eta_sd > 1.0 / numpy.sqrt(numpy.finfo(float).eps):
-        result[interior] = probabilities > (1.0 - mu)
-    else:
-        concentration = (1.0 / eta_sd) ** 2
-        result[interior] = betaincinv(
-            mu * concentration, (1.0 - mu) * concentration, probabilities
-        )
+    result[interior] = betaincinv(
+        mu * damage_concentration,
+        (1.0 - mu) * damage_concentration,
+        probabilities,
+    )
     return result
 
 
@@ -209,7 +204,7 @@ def calculate_direct_damages(
     hazard_cv: float | Mapping[Any, float] = 0.0,
     curves: Mapping[str, "DamageCurve"],
     curve_weights: Mapping[str, float],
-    eta_sd: float = 0.0,
+    damage_concentration: float = 1.0,
     cost_mean: float | str,
     cost_asset_cv: float = 0.0,
     cost_systemic_cv: float = 0.0,
@@ -269,14 +264,14 @@ def calculate_direct_damages(
     curve_weights : Mapping[str, float]
         Non-negative relative selection weights for the curves. Weights are
         normalised before sampling and must have a positive total.
-    eta_sd : float, default 0.0
-        Non-negative beta dispersion scale. For curve fraction m in (0, 1),
-        sample Beta(m / eta_sd**2, (1 - m) / eta_sd**2). The conditional
-        mean is m and variance is ``m * (1 - m) * eta_sd**2 / (1 + eta_sd**2)``.
-        Fractions 0 and 1 remain exact, and zero disables noise. This replaces
-        the former clipped multiplicative lognormal noise; eta_sd is no longer
-        a normal standard deviation. One shared normal draw is converted to
-        a uniform quantile and used across each asset/scenario's splits and cases.
+    damage_concentration : float, default 1.0
+        Non-negative beta concentration multiplier. For curve fraction m in
+        (0, 1), sample ``Beta(m * damage_concentration,
+        (1 - m) * damage_concentration)``. The conditional mean is m and
+        variance is ``m * (1 - m) / (1 + damage_concentration)``. Fractions 0
+        and 1 remain exact; zero disables noise. One shared normal draw is
+        converted to a uniform quantile and used across each asset/scenario's
+        splits and cases.
     cost_mean : float or str
         Baseline rehabilitation cost per unit of quantity. Give a non-negative number
         to use the same mean for all assets, or a column name to read an
@@ -402,10 +397,10 @@ def calculate_direct_damages(
 
     return_period_values = _validate_return_periods(return_periods, intensity_columns)
 
-    if not _is_finite_non_negative(eta_sd) or not _is_finite_non_negative(
-        cost_asset_cv
-    ):
-        raise ValueError("eta_sd and cost_asset_cv must be non-negative")
+    if not _is_finite_non_negative(
+        damage_concentration
+    ) or not _is_finite_non_negative(cost_asset_cv):
+        raise ValueError("damage_concentration and cost_asset_cv must be non-negative")
     if not _is_finite_non_negative(cost_systemic_cv):
         raise ValueError("cost_systemic_cv must be finite and non-negative")
     if isinstance(hazard_cv, Mapping):
@@ -514,7 +509,7 @@ def calculate_direct_damages(
                 if mask.any():
                     damage_fraction[mask] = curve.damage_fraction(hazard[mask])
             damage_fraction = _sample_damage_fraction(
-                damage_fraction, z_damage, eta_sd
+                damage_fraction, z_damage, damage_concentration
             )  # (n, s)
             total = (damage_fraction * quantities[None, :] * cost_draw[:, None]).sum(
                 axis=1
@@ -577,7 +572,7 @@ def calculate_direct_damages(
         "cost_asset_cv": cost_asset_cv,
         "cost_systemic_cv": cost_systemic_cv,
         "hazard_cv": hazard_cv_by_case,
-        "eta_sd": eta_sd,
+        "damage_concentration": damage_concentration,
         "distributions": {
             "hazard": "lognormal",
             "cost_system": "lognormal",

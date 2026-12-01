@@ -124,7 +124,7 @@ def run(
         cost_asset_cv=0.2,
         cost_systemic_cv=0.25,
         hazard_cv={rp: 0.15 for rp in RETURN_PERIODS},
-        eta_sd=0.15,
+        damage_concentration=0.15,
         n_samples=n_samples,
         quantiles=None if ead_only else QUANTILES,
         ead_quantiles=QUANTILES,
@@ -143,7 +143,7 @@ def check_result(
         "total_quantiles": None if ead_only else n_scenarios * len(RETURN_PERIODS),
         "total_ead_quantiles": n_scenarios,
     }
-    columns = [f"q_{round(q * 100):02d}" for q in QUANTILES]
+    columns = [f"q_{q * 100:g}" for q in QUANTILES]
     for field, n_rows in expected_rows.items():
         frame = getattr(result, field)
         if n_rows is None:

@@ -31,18 +31,20 @@ def test_lognormal_multipliers_preserve_mean_and_cv(cv):
     assert samples.std() / samples.mean() == pytest.approx(cv, rel=0.04, abs=1e-12)
 
 
-@pytest.mark.parametrize("eta_sd", [0.0, 0.15, 1.0])
-def test_beta_damage_noise_preserves_means_bounds_and_endpoints(eta_sd):
+@pytest.mark.parametrize("damage_concentration", [0.0, 0.15, 1.0, 10.0])
+def test_beta_damage_noise_preserves_means_bounds_and_endpoints(
+    damage_concentration,
+):
     means = numpy.array([0.0, 0.01, 0.5, 0.94, 0.99, 1.0])
     z = ndtri((numpy.arange(20_000) + 0.5) / 20_000)
     samples = _sample_damage_fraction(
-        numpy.broadcast_to(means, (len(z), len(means))), z, eta_sd
+        numpy.broadcast_to(means, (len(z), len(means))), z, damage_concentration
     )
     assert ((samples >= 0) & (samples <= 1)).all()
     assert_allclose(samples.mean(axis=0), means, atol=1e-4)
     assert (samples[:, 0] == 0).all()
     assert (samples[:, -1] == 1).all()
-    expected_variance = means * (1 - means) * eta_sd**2 / (1 + eta_sd**2)
+    expected_variance = means * (1 - means) / (1 + damage_concentration)
     assert_allclose(samples.var(axis=0), expected_variance, atol=1e-4)
 
 
@@ -565,7 +567,8 @@ def test_direct_damages_share_curve_draws_across_splits():
 
 
 @pytest.mark.parametrize(
-    "uncertainty", ["hazard_cv", "eta_sd", "cost_asset_cv", "cost_systemic_cv"]
+    "uncertainty",
+    ["hazard_cv", "damage_concentration", "cost_asset_cv", "cost_systemic_cv"],
 )
 def test_direct_damages_share_hazard_damage_and_cost_draws_across_splits(uncertainty):
     split_inputs = pandas.DataFrame(
@@ -625,7 +628,9 @@ def test_direct_damages_share_curve_draws_across_assets():
     assert summary.loc["b", "q_50"] == pytest.approx(16.0)
 
 
-@pytest.mark.parametrize("uncertainty", ["hazard_cv", "eta_sd", "cost_asset_cv"])
+@pytest.mark.parametrize(
+    "uncertainty", ["hazard_cv", "damage_concentration", "cost_asset_cv"]
+)
 @pytest.mark.parametrize("scenario", [None, "scenario"])
 def test_direct_damages_draw_local_uncertainty_independently(uncertainty, scenario):
     splits = pandas.DataFrame(
@@ -682,7 +687,7 @@ def test_direct_damages_share_draws_across_return_periods():
         cost_asset_cv=0.2,
         cost_systemic_cv=0.2,
         hazard_cv=0.1,
-        eta_sd=0.0,
+        damage_concentration=0.0,
         n_samples=10,  # Low samples
         quantiles=(0.05, 0.25, 0.5, 0.75, 0.95),
         seed=9,
@@ -958,7 +963,7 @@ def test_direct_damages_lognormal_cost_stages(monkeypatch):
         ("zero_samples", ValueError, "n_samples"),
         ("noninteger_samples", ValueError, "n_samples"),
         ("boolean_samples", ValueError, "n_samples"),
-        ("none_eta_sd", ValueError, "non-negative"),
+        ("none_damage_concentration", ValueError, "non-negative"),
         ("none_cost_asset_cv", ValueError, "non-negative"),
         ("none_cost_systemic_cv", ValueError, "cost_systemic_cv"),
         ("none_hazard_cv", ValueError, "hazard_cv values"),
@@ -967,8 +972,8 @@ def test_direct_damages_lognormal_cost_stages(monkeypatch):
         ("out_of_range_quantile", ValueError, "quantiles must be a non-empty sequence"),
         ("nonfinite_quantile", ValueError, "quantiles must be a non-empty sequence"),
         ("duplicate_quantiles", ValueError, "quantiles must not contain duplicates"),
-        ("negative_eta_sd", ValueError, "non-negative"),
-        ("nonfinite_eta_sd", ValueError, "non-negative"),
+        ("negative_damage_concentration", ValueError, "non-negative"),
+        ("nonfinite_damage_concentration", ValueError, "non-negative"),
         ("negative_cost_asset_cv", ValueError, "non-negative"),
         ("nonfinite_cost_asset_cv", ValueError, "non-negative"),
         (
@@ -1099,8 +1104,8 @@ def test_direct_damages_validates_inputs(bad_input, error, message):
             arguments["n_samples"] = 1.5
         case "boolean_samples":
             arguments["n_samples"] = True
-        case "none_eta_sd":
-            arguments["eta_sd"] = None
+        case "none_damage_concentration":
+            arguments["damage_concentration"] = None
         case "none_cost_asset_cv":
             arguments["cost_asset_cv"] = None
         case "none_cost_systemic_cv":
@@ -1117,10 +1122,10 @@ def test_direct_damages_validates_inputs(bad_input, error, message):
             arguments["quantiles"] = (numpy.nan,)
         case "duplicate_quantiles":
             arguments["quantiles"] = (0.5, 0.5)
-        case "negative_eta_sd":
-            arguments["eta_sd"] = -0.1
-        case "nonfinite_eta_sd":
-            arguments["eta_sd"] = numpy.inf
+        case "negative_damage_concentration":
+            arguments["damage_concentration"] = -0.1
+        case "nonfinite_damage_concentration":
+            arguments["damage_concentration"] = numpy.inf
         case "negative_cost_asset_cv":
             arguments["cost_asset_cv"] = -0.1
         case "nonfinite_cost_asset_cv":
