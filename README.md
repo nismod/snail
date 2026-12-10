@@ -308,6 +308,30 @@ To report raster window counts, application-buffer bytes and timings for dense,
 linear, clustered and sparse cell layouts, run
 ``python scripts/benchmark_raster_reads.py``.
 
+### Large raster integration checks
+
+These tests are opt-in, so a plain `pytest` run skips them. Each one samples a
+few cells from a large remote raster and checks that `snail` returns the same
+values as a direct read from that source. Nothing is copied into the
+repository, and the whole raster is never read into memory.
+
+Set `SNAIL_TEST_REMOTE_RASTER` to run them:
+
+```bash
+SNAIL_TEST_REMOTE_RASTER=1 pytest tests/test_remote_raster_sources.py
+```
+
+The sources are fixed in the test file:
+
+- a GeoTIFF mosaic, read through GDAL's GTI driver:
+  `GTI:/vsicurl/https://data.source.coop/rebalance-earth/ea-dem/ea-lidar-fz-dsm-1m-items.parquet`.
+  Its index is a Parquet file, so this test needs a GDAL build with the Parquet
+  driver. The rasterio wheels from PyPI don't include it, so the test is
+  skipped there. To run it, install GDAL from conda-forge with
+  `libgdal-arrow-parquet`.
+- a Zarr store, read anonymously from Google Cloud Storage:
+  `gs://cmip6/CMIP6/CMIP/AS-RCEC/TaiESM1/1pctCO2/r1i1p1f1/Amon/hfls/gn/v20200225/`
+
 ### C++ library
 
 The C++ library in `extension/src` contains the core routines to find intersections of

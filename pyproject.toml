@@ -92,7 +92,6 @@ include = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["integration: opt-in tests that access user-supplied large or remote datasets"]
 filterwarnings = [
     # These dependencies still use Affine's deprecated multiplication syntax.
     # The warnings are emitted inside the dependencies, not by snail code.
