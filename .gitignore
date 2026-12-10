@@ -50,5 +50,6 @@ docs/source/tutorials
 .DS_Store
 
 # WIP
+notes
 extension-rust
 tmp.*
