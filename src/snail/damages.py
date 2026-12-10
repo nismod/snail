@@ -1,143 +1,34 @@
 """Damage assessment"""
 
+import json
+import operator
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from numbers import Real
-from typing import Any
+from collections.abc import Hashable
+from functools import partial
+from typing import Annotated, Any
 
+import numba
 import numpy
 import pandas
 import pandera.pandas as pandera
+import xarray
 from pandera.typing import DataFrame, Series
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    model_validator,
+    validate_call,
+)
 from scipy.interpolate import interp1d
+from scipy.special import ndtri
 
 
-@dataclass(frozen=True)
-class DirectDamageResult:
-    """Summarised sampled direct damages and their reproducibility metadata.
-
-    ``metadata`` records the seed and model inputs. ``quantiles`` is a long-form
-    frame with one row per asset, scenario and intensity case, when requested.
-    ``ead_quantiles`` contains one row per asset and scenario when requested.
-    Quantile columns are named ``q_05``, ``q_50``, etc.
-
-    When asset aggregation is requested, ``total_quantiles`` and
-    ``total_ead_quantiles`` summarise sums across assets within each scenario.
-    All raw samples are discarded after summarising.
-    """
-
-    metadata: dict[str, Any]
-    quantiles: pandas.DataFrame | None
-    ead_quantiles: pandas.DataFrame | None = None
-    total_quantiles: pandas.DataFrame | None = None
-    total_ead_quantiles: pandas.DataFrame | None = None
-
-
-def _is_finite_non_negative(value: Any) -> bool:
-    return (
-        isinstance(value, Real)
-        and not isinstance(value, bool)
-        and bool(numpy.isfinite(value))
-        and value >= 0
-    )
-
-
-def _validate_quantiles(
-    quantiles: Sequence[float] | None, name: str
-) -> tuple[tuple[float, ...] | None, list[str] | None]:
-    if quantiles is None:
-        return None, None
-    quantiles = tuple(quantiles)
-    if len(quantiles) == 0 or any(
-        not isinstance(q, Real) or not numpy.isfinite(q) or not 0 <= q <= 1
-        for q in quantiles
-    ):
-        raise ValueError(f"{name} must be a non-empty sequence in [0, 1]")
-    if len(set(quantiles)) != len(quantiles):
-        raise ValueError(f"{name} must not contain duplicates")
-    # avoid rounding - keep precision in label in case of non-whole-percentile quantiles
-    columns = [f"q_{(q * 100)}".removesuffix(".0") for q in quantiles]
-    if len(set(columns)) != len(columns):
-        raise ValueError(f"{name} must map to distinct percentile column names")
-    return quantiles, columns
-
-
-def _validate_return_periods(
-    return_periods: Mapping[Any, float] | None,
-    intensity_columns: Mapping[Any, str],
-) -> dict[Any, float] | None:
-    """Check case labels and normalise finite, unique return periods in years."""
-    if return_periods is None:
-        return None
-    if not isinstance(return_periods, Mapping):
-        # Preserve the public API's ValueError for invalid return-period inputs.
-        raise ValueError("return_periods must map intensity-case labels to years")  # noqa: TRY004
-    if set(return_periods) != set(intensity_columns):
-        raise ValueError("return_periods keys must match intensity_columns")
-    try:
-        values = {case: float(period) for case, period in return_periods.items()}
-    except (TypeError, ValueError) as error:
-        raise ValueError(
-            "return periods must be finite numbers of at least one year"
-        ) from error
-    periods = numpy.asarray(list(values.values()), dtype=float)
-    if (
-        not numpy.isfinite(periods).all()
-        or (periods < 1.0).any()
-        or len(set(periods)) != len(periods)
-    ):
-        raise ValueError("return periods must be finite, unique, and at least one year")
-    return values
-
-
-def _quantile_summary(
-    samples: numpy.ndarray, quantiles: Sequence[float], columns: Sequence[str]
-) -> dict[str, float]:
-    """Calculate requested quantiles together and map them to output columns."""
-    values = numpy.quantile(samples, quantiles)
-    return {column: float(value) for column, value in zip(columns, values)}
-
-
-def _integrate_ead_samples(
-    sampled_damage_by_case: Mapping[Any, numpy.ndarray],
-    return_periods: Mapping[Any, float],
-) -> numpy.ndarray:
-    """
-    Integrate arrays of damage-probability pairs to find Expected Annual
-    Damages (EAD).
-
-    Damage is assumed to vary linearly with natural log of annual exceedance
-    probability between supplied events. Each interval's contribution to EAD is
-    integrated analytically with respect to annual exceedance probability.
-
-    We peform constant extrapolation in damage from the lowest supplied
-    probability to zero probability. There is no extrapolation beyond the
-    highest supplied probability.
-
-    Parameters
-    ----------
-    sampled_damage_by_case : Mapping[Any, numpy.ndarray]
-        Mapping from ``k`` intensity-case labels to one-dimensional damage
-        arrays of shape ``(n,)``, where ``n`` is the number of simulation
-        samples. All arrays must have the same length.
-    return_periods : Mapping[Any, float]
-        Mapping from the same ``k`` case labels to finite, unique return periods
-        in years, each at least one year. At least one case is required. Annual
-        exceedance probability is ``1 / return_period``. Cases are sorted by
-        increasing probability before integration.
-
-    Returns
-    -------
-    numpy.ndarray
-        Expected annual damage samples of shape ``(n,)``, including the
-        low-probability tail rectangle. Each output corresponds to the same
-        sample index in the input damage arrays.
-    """
-    cases = sorted(return_periods, key=lambda case: 1.0 / return_periods[case])
-    p = numpy.asarray([1.0 / return_periods[case] for case in cases])
-    D = numpy.column_stack([sampled_damage_by_case[case] for case in cases])
-
+def _integrate_sorted_ead(D: numpy.ndarray, p: numpy.ndarray) -> numpy.ndarray:
+    """Integrate damages ``D`` of shape ``(..., k)`` over increasing
+    probabilities ``p`` of shape ``(k,)``, removing the last axis."""
     p_0 = p[:-1]  # lower probability
     p_1 = p[1:]  # higher probability
     w = p_1 - p_0  # width
@@ -161,442 +52,11 @@ def _integrate_ead_samples(
     # I = D_0 * w + (D_1 - D_0) * (p_1 - lambda)
     #   = D_0 * (lambda - p_0) + D_1 * (p_1 - lambda)
 
-    areas = D[:, :-1] * (lambd - p_0) + D[:, 1:] * (p_1 - lambd)
-    integral = areas.sum(axis=1)
-    rare_tail = p[0] * D[:, 0]
+    areas = D[..., :-1] * (lambd - p_0) + D[..., 1:] * (p_1 - lambd)
+    integral = areas.sum(axis=-1)
+    rare_tail = p[0] * D[..., 0]
 
     return integral + rare_tail
-
-
-def calculate_direct_damages(
-    splits: pandas.DataFrame,
-    *,
-    asset_id: str,
-    quantity: str,
-    intensity_columns: Mapping[Any, str],
-    hazard_cv: float | Mapping[Any, float] = 0.0,
-    curves: Mapping[str, "DamageCurve"],
-    curve_weights: Mapping[str, float],
-    eta_sd: float = 0.0,
-    cost_mean: float | str,
-    cost_asset_cv: float = 0.0,
-    cost_systemic_cv: float = 0.0,
-    n_samples: int = 1000,
-    quantiles: Sequence[float] | None = None,
-    return_periods: Mapping[Any, float] | None = None,
-    ead_quantiles: Sequence[float] | None = None,
-    seed: int | None = None,
-    scenario: str | None = None,
-    aggregate_assets: bool = False,
-) -> DirectDamageResult:
-    """Sample and summarise direct damages for pre-split assets.
-
-    Each row in ``splits`` is one asset split. ``intensity_columns`` maps
-    intensity-case labels (such as named events or return-periods) to hazard
-    intensity columns. Each simulation selects a weighted damage curve and
-    draws a systemic cost multiplier shared across all assets and scenarios.
-    Each asset/scenario group then receives independent hazard, damage-noise
-    and local cost draws, shared across its splits and intensity cases.
-    Hazard and cost values are clamped at zero, damage fractions are clipped to [0, 1],
-    and asset splits damages are summed for each intensity case. The result
-    returns requested quantiles and run metadata. Samples can optionally be
-    accumulated across assets to calculate total quantiles.
-
-    In the equations below, ``Z`` denotes a draw from a standard normal
-    distribution with mean 0 and standard deviation 1.
-
-    Parameters
-    ----------
-    splits : pandas.DataFrame
-        Pre-split asset data, with one row per split. Each split's quantity
-        and hazard intensities are used to calculate and aggregate its damage.
-    asset_id : str
-        Name of the column identifying the parent asset for each split.
-    quantity : str
-        Name of the column giving each split's non-negative quantity: count
-        (normally 1) for points, length for lines, or area for polygons.
-        Units must match the per-unit rehabilitation cost. Each asset has one
-        geometry type, but different assets may use different quantity units.
-        Geometry measurement and unit consistency are the caller's responsibility.
-    intensity_columns : Mapping[Any, str]
-        Mapping from an intensity-case label to the column containing its
-        central hazard intensity for each segment. Labels identify the cases
-        in the returned summaries and may represent any kind of event or
-        return-period maps, for example.
-    hazard_cv : float or Mapping[Any, float], default 0.0
-        Coefficient of variation of hazard intensity before clamping. Supply
-        one value for all cases or a mapping from each intensity-case label
-        to its value; the mapping keys must exactly match ``intensity_columns``.
-        A case's sampled intensity is
-        ``max(0, mean * (1 + hazard_cv * Z))``.
-    curves : Mapping[str, DamageCurve]
-        Damage curves available for sampling, keyed by identifiers that match
-        the keys in ``curve_weights``.
-    curve_weights : Mapping[str, float]
-        Non-negative relative selection weights for the curves. Weights are
-        normalised before sampling and must have a positive total.
-    eta_sd : float, default 0.0
-        Standard deviation of the normal damage-noise term. The sampled
-        damage fraction is multiplied by
-        ``exp(eta_sd * Z - eta_sd**2 / 2)`` before clipping to [0, 1].
-    cost_mean : float or str
-        Baseline rehabilitation cost per unit of quantity. Give a non-negative number
-        to use the same mean for all assets, or a column name to read an
-        asset-specific mean. Column values must be constant across that
-        asset's splits within each scenario. For a point with quantity 1,
-        this is the whole-asset cost; for lines and polygons, value is assumed
-        uniformly distributed per unit length or area.
-    cost_asset_cv : float, default 0.0
-        Coefficient of variation of the asset normal cost factor before clamping.
-        Sampled unit cost is ``max(0, systemic_cost * (1 + cost_asset_cv * Z))``,
-        with an independent draw for each asset/scenario group, shared across
-        its splits and intensity cases. Zero disables asset-specific cost variation.
-    cost_systemic_cv : float, default 0.0
-        Finite, non-negative coefficient of variation of the systemic normal
-        cost factor before clamping. Each simulation uses
-        ``systemic_cost = cost_mean * max(0, 1 + cost_systemic_cv * Z_system)``.
-        The same dimensionless multiplier applies to every asset/scenario
-        baseline, including assets with different quantity units.
-        Zero disables systemic cost variation.
-    n_samples : int, default 1000
-        Number of uncertainty realisations to draw for each asset or
-        asset/scenario group.
-    quantiles : Sequence[float] or None, default None
-        Quantiles to report for each asset and intensity case. Values must be
-        in [0, 1]; output columns use percentile names such as ``q_05``. Set
-        to None to omit per-intensity quantiles.
-    return_periods : Mapping[Any, float] or None, default None
-        Mapping from intensity-case labels to return periods in years. Supply
-        this together with ``ead_quantiles`` to request expected annual damage
-        (EAD) quantiles. Keys must exactly match ``intensity_columns``.
-        Note that return periods RP are interpreted as the reciprocal of annual
-        exceedance probability (AEP), so ``AEP = 1 / RP``. If the hazard data
-        instead defines return period R as the mean recurrence interval of
-        events exceeding a theshold, it should be converted to ``1 / AEP``.
-        For example, assuming a Poisson process for events, R = 2 years
-        corresponds to AEP ~0.393 or RP ~2.54. This distinction would affect
-        expected annual damage (EAD) calculations.
-    ead_quantiles : Sequence[float] or None, default None
-        Quantiles to report for each asset/scenario EAD distribution. Requires
-        ``return_periods``. Values use the same validation and column naming as
-        ``quantiles``.
-    seed : int or None, default None
-        Seed for random number generator. Set a seed to make the sampled
-        summaries reproducible for the same inputs and row order.
-    scenario : str or None, default None
-        Optional column identifying scenarios. If supplied, aggregation and
-        local random draws are grouped by both asset and scenario; otherwise
-        they are grouped by asset alone. Systemic draws span all scenarios.
-    aggregate_assets : bool, default False
-        Sum matching simulation samples across assets, separately within each
-        scenario. Return ``total_quantiles`` at ``quantiles`` when supplied.
-        When EAD is requested, integrate the summed event samples and return
-        ``total_ead_quantiles`` at ``ead_quantiles``. Total summaries include
-        ``n_assets`` and ``n_splits``.
-
-    Returns
-    -------
-    DirectDamageResult
-        ``quantiles`` contains one row per asset, scenario (if supplied), and
-        intensity case when requested. ``ead_quantiles`` contains one row per
-        asset/scenario group when requested. Both have ``n_splits`` and one
-        column per requested quantile. ``metadata`` records the seed and model
-        configuration. When ``aggregate_assets`` is True, the ``total_*``
-        fields contain corresponding total quantile summaries; otherwise
-        these fields are None. Total event summaries use one row per scenario
-        and intensity case; total EAD summaries use one row per scenario.
-
-    Raises
-    ------
-    KeyError
-        If a required input column is missing.
-    ValueError
-        If parameters are invalid, numeric inputs are missing or non-finite,
-        or a column-based cost mean varies within an asset/scenario group.
-
-    Notes
-    -----
-    Curve choices and systemic cost multipliers are shared across the entire call
-    at each simulation index. Hazard, damage noise and local cost draws are
-    independent between asset/scenario groups and shared across all splits
-    and intensity cases within each group. Both cost stages are clamped at
-    zero; the final cost mean may therefore differ from the input baseline.
-
-    Global damage curve choices are made first, then systemic cost draws, then
-    local draws for each group. Metadata records inputs and draw_scopes ("call"
-    or "asset_scenario").
-
-    Asset aggregation sums corresponding simulation indices before calculating
-    total quantiles. This preserves shared systemic uncertainty and local
-    variation. Total EAD integrates the summed event damages; the fixed
-    integration weights make this equivalent to summing asset EAD samples.
-
-    If EAD is requested, each sample's damage is assumed linear in the natural
-    logarithm of annual exceedance probability between supplied events. These
-    intervals are integrated analytically with respect to probability. We peform
-    constant extrapolation in damage from the lowest supplied probability to
-    zero probability. There is no extrapolation beyond the highest supplied
-    probability. Quantiles are calculated from the integrated samples.
-    """
-    required = {asset_id, quantity, *intensity_columns.values()}
-    if scenario is not None:
-        required.add(scenario)
-    if isinstance(cost_mean, str):
-        required.add(cost_mean)
-    missing = required - set(splits.columns)
-    if missing:
-        raise KeyError(f"Required columns not present in splits: {sorted(missing)}")
-    if not intensity_columns:
-        raise ValueError("intensity_columns must contain at least one intensity case")
-    if (
-        not isinstance(n_samples, (int, numpy.integer))
-        or isinstance(n_samples, bool)
-        or n_samples <= 0
-    ):
-        raise ValueError("n_samples must be greater than zero")
-
-    if quantiles is None and ead_quantiles is None:
-        raise ValueError("request quantiles, ead_quantiles, or both")
-    quantiles, quantile_columns = _validate_quantiles(quantiles, "quantiles")
-    ead_quantiles, ead_quantile_columns = _validate_quantiles(
-        ead_quantiles, "ead_quantiles"
-    )
-    if (ead_quantiles is None) != (return_periods is None):
-        raise ValueError("return_periods and ead_quantiles must be supplied together")
-
-    return_period_values = _validate_return_periods(return_periods, intensity_columns)
-
-    if not _is_finite_non_negative(eta_sd) or not _is_finite_non_negative(
-        cost_asset_cv
-    ):
-        raise ValueError("eta_sd and cost_asset_cv must be non-negative")
-    if not _is_finite_non_negative(cost_systemic_cv):
-        raise ValueError("cost_systemic_cv must be finite and non-negative")
-    if isinstance(hazard_cv, Mapping):
-        missing_cv = set(intensity_columns) - set(hazard_cv)
-        if missing_cv:
-            raise ValueError(f"hazard_cv missing intensity cases: {sorted(missing_cv)}")
-        unknown_cv = set(hazard_cv) - set(intensity_columns)
-        if unknown_cv:
-            raise ValueError(
-                f"hazard_cv has unknown intensity cases: {sorted(unknown_cv, key=str)}"
-            )
-        hazard_cv_by_case = {case: hazard_cv[case] for case in intensity_columns}
-    else:
-        hazard_cv_by_case = dict.fromkeys(intensity_columns, hazard_cv)
-    if not all(_is_finite_non_negative(cv) for cv in hazard_cv_by_case.values()):
-        raise ValueError("hazard_cv values must be non-negative")
-    hazard_cv_by_case = {case: float(cv) for case, cv in hazard_cv_by_case.items()}
-
-    if not curves or set(curves) != set(curve_weights):
-        raise ValueError("curves and curve_weights must have the same non-empty keys")
-    weights = numpy.asarray([curve_weights[key] for key in curves], dtype=float)
-    if not numpy.isfinite(weights).all() or (weights < 0).any() or weights.sum() <= 0:
-        raise ValueError("curve_weights must be finite, non-negative, and sum > 0")
-    weights /= weights.sum()
-    normalised_curve_weights = {key: weight for key, weight in zip(curves, weights)}
-    curve_ids = list(curves)
-    curve_values = [curves[key] for key in curve_ids]
-
-    if not isinstance(cost_mean, str) and not _is_finite_non_negative(cost_mean):
-        raise ValueError("cost_mean must be finite and non-negative")
-    numeric_columns = list(dict.fromkeys([quantity, *intensity_columns.values()]))
-    if isinstance(cost_mean, str) and cost_mean not in numeric_columns:
-        numeric_columns.append(cost_mean)
-    working = splits.copy()
-    for column in numeric_columns:
-        values = pandas.to_numeric(splits[column], errors="coerce")
-        if values.isna().any() or not numpy.isfinite(values.to_numpy()).all():
-            raise ValueError(f"Column '{column}' must contain finite numeric values")
-        if (values < 0).any():
-            raise ValueError(f"Column '{column}' must be non-negative")
-        working[column] = values
-
-    group_cols = [asset_id] + ([scenario] if scenario is not None else [])
-    if working[group_cols].isna().any().any():
-        raise ValueError("Asset and scenario identifiers must not be missing")
-
-    rng = numpy.random.default_rng(seed)
-
-    # s = the number of splits; n = n_samples
-    # Make systemic draws, shared across the whole call
-    selected_curve = rng.choice(len(curve_values), size=n_samples, p=weights)  # (n,)
-    z_system = rng.standard_normal(n_samples)  # (n,)
-    systemic_multiplier = numpy.maximum(0.0, 1.0 + cost_systemic_cv * z_system)  # (n,)
-
-    rows: list[dict[str, Any]] = []
-    ead_rows: list[dict[str, Any]] = []
-    total_samples: dict[Any, dict[Any, numpy.ndarray]] = {}
-    total_counts: dict[Any, dict[str, int]] = {}
-    grouper: str | list[str] = group_cols[0] if len(group_cols) == 1 else group_cols
-
-    # Asset-scenario loop
-    for key, group in working.groupby(grouper, sort=False, dropna=False):
-        key_values = (key,) if len(group_cols) == 1 else key
-        # e.g. {"asset_id": "road_2718", "scenario": "future"}
-        group_identifiers = dict(zip(group_cols, key_values))
-
-        if aggregate_assets:
-            scenario_key = group_identifiers[scenario] if scenario is not None else None
-            if scenario_key not in total_samples:
-                total_samples[scenario_key] = {
-                    case: numpy.zeros(n_samples) for case in intensity_columns
-                }
-                total_counts[scenario_key] = {"n_assets": 0, "n_splits": 0}
-            total_counts[scenario_key]["n_assets"] += 1
-            total_counts[scenario_key]["n_splits"] += len(group)
-
-        if isinstance(cost_mean, str):
-            costs = group[cost_mean].to_numpy(dtype=float)
-            if not numpy.allclose(costs, costs[0]):
-                raise ValueError(
-                    f"Cost mean must be constant within group {group_identifiers!r}"
-                )
-            group_cost_mean = float(costs[0])
-        else:
-            group_cost_mean = float(cost_mean)
-
-        # Make local draws, shared across asset-scenario
-        size = len(group)  # s
-        z_hazard = rng.standard_normal(n_samples)  # (n,)
-        z_damage = rng.standard_normal(n_samples)  # (n,)
-        z_cost = rng.standard_normal(n_samples)  # (n,)
-        systemic_cost = group_cost_mean * systemic_multiplier  # (n,)
-        cost_draw = numpy.maximum(
-            0.0, systemic_cost * (1.0 + cost_asset_cv * z_cost)
-        )  # (n,)
-        damage_multiplier = numpy.exp(eta_sd * z_damage - 0.5 * eta_sd**2)  # (n,)
-        quantities = group[quantity].to_numpy(dtype=float)  # (s,)
-        sampled_totals: dict[Any, numpy.ndarray] = {}  # each value: (n,)
-
-        # Intensity case (e.g. return-period) iterator
-        for case, column in intensity_columns.items():
-            means = group[column].to_numpy(dtype=float)  # (s,)
-            hazard = numpy.maximum(
-                0.0,
-                means[None, :] * (1.0 + hazard_cv_by_case[case] * z_hazard[:, None]),
-            )  # (n, s)
-            damage_fraction = numpy.empty((n_samples, size), dtype=float)  # (n, s)
-            for curve_index, curve in enumerate(curve_values):
-                mask = selected_curve == curve_index  # (n,)
-                if mask.any():
-                    damage_fraction[mask] = curve.damage_fraction(hazard[mask])
-            damage_fraction = numpy.clip(
-                damage_fraction * damage_multiplier[:, None], 0.0, 1.0
-            )  # (n, s)
-            total = (damage_fraction * quantities[None, :] * cost_draw[:, None]).sum(
-                axis=1
-            )  # (n,)
-            if aggregate_assets:
-                total_samples[scenario_key][case] += total
-
-            if quantiles is not None:
-                summary = dict(group_identifiers)
-                summary["intensity_case"] = case
-                summary["n_splits"] = size
-                summary.update(_quantile_summary(total, quantiles, quantile_columns))
-                rows.append(summary)
-            if ead_quantiles is not None:
-                sampled_totals[case] = total
-
-        if ead_quantiles is not None:
-            ead_samples = _integrate_ead_samples(
-                sampled_totals, return_period_values
-            )  # (n,)
-            summary = dict(group_identifiers)
-            summary["n_splits"] = size
-            summary.update(
-                _quantile_summary(ead_samples, ead_quantiles, ead_quantile_columns)
-            )
-            ead_rows.append(summary)
-
-    total_rows: list[dict[str, Any]] = []
-    total_ead_rows: list[dict[str, Any]] = []
-    for scenario_key, totals in total_samples.items():
-        total_identifiers = {scenario: scenario_key} if scenario is not None else {}
-        total_identifiers.update(total_counts[scenario_key])
-        if quantiles is not None:
-            for case, samples in totals.items():
-                summary = dict(total_identifiers, intensity_case=case)
-                summary.update(_quantile_summary(samples, quantiles, quantile_columns))
-                total_rows.append(summary)
-        if ead_quantiles is not None:
-            samples = _integrate_ead_samples(totals, return_period_values)
-            summary = dict(total_identifiers)
-            summary.update(
-                _quantile_summary(samples, ead_quantiles, ead_quantile_columns)
-            )
-            total_ead_rows.append(summary)
-
-    metadata = {
-        "seed": seed,
-        "n_samples": n_samples,
-        "quantiles": list(quantiles) if quantiles is not None else None,
-        "return_periods": return_period_values,
-        "ead_quantiles": (list(ead_quantiles) if ead_quantiles is not None else None),
-        "asset_id_column": asset_id,
-        "scenario_column": scenario,
-        "aggregate_assets": aggregate_assets,
-        "quantity_column": quantity,
-        "intensity_columns": dict(intensity_columns),
-        "curve_ids": curve_ids,
-        "curve_weights": dict(normalised_curve_weights),
-        "cost_mean": cost_mean,
-        "cost_asset_cv": cost_asset_cv,
-        "cost_systemic_cv": cost_systemic_cv,
-        "hazard_cv": hazard_cv_by_case,
-        "eta_sd": eta_sd,
-        "draw_scopes": {
-            "damage_curve": "call",
-            "cost_system": "call",
-            "hazard": "asset_scenario",
-            "damage_noise": "asset_scenario",
-            "cost": "asset_scenario",
-        },
-    }
-    quantile_frame = None
-    if quantiles is not None:
-        output_columns = [*group_cols, "intensity_case", "n_splits", *quantile_columns]
-        quantile_frame = pandas.DataFrame(rows, columns=output_columns)
-    ead_quantile_frame = None
-    if ead_quantiles is not None:
-        output_columns = [*group_cols, "n_splits", *ead_quantile_columns]
-        ead_quantile_frame = pandas.DataFrame(ead_rows, columns=output_columns)
-
-    total_quantile_frame = None
-    total_ead_quantile_frame = None
-    scenario_columns = [scenario] if scenario is not None else []
-    if aggregate_assets and quantiles is not None:
-        output_columns = [
-            *scenario_columns,
-            "intensity_case",
-            "n_assets",
-            "n_splits",
-            *quantile_columns,
-        ]
-        total_quantile_frame = pandas.DataFrame(total_rows, columns=output_columns)
-    if aggregate_assets and ead_quantiles is not None:
-        output_columns = [
-            *scenario_columns,
-            "n_assets",
-            "n_splits",
-            *ead_quantile_columns,
-        ]
-        total_ead_quantile_frame = pandas.DataFrame(
-            total_ead_rows, columns=output_columns
-        )
-
-    return DirectDamageResult(
-        quantiles=quantile_frame,
-        metadata=metadata,
-        ead_quantiles=ead_quantile_frame,
-        total_quantiles=total_quantile_frame,
-        total_ead_quantiles=total_ead_quantile_frame,
-    )
-
-
-# TODO check `nismod/east-africa-transport` and `nismod/jamaica-infrastructure`
-# manipulations of damage curves
 
 
 class DamageCurve(ABC):
@@ -888,3 +348,623 @@ class PiecewiseLinearDamageCurve(DamageCurve):
         ax.set_xlabel("Hazard Intensity")
 
         return ax
+
+
+# Philox key word 1 for each stream; key word 0 is the seed.
+_STREAM_IDS = {"curve": 1, "system": 2, "hazard": 3, "damage": 4, "cost": 5}
+# Philox counter word 3 marks what counter word 2 holds.
+_COUNTER_LOCAL = 0  # word 2 is the asset key
+_COUNTER_SYSTEMIC = 1  # word 2 is zero: no systemic key
+_COUNTER_SYSTEMIC_KEYED = 2  # word 2 is the systemic key
+# Target number of float64 values in one chunk of (split, ..., event, sample)
+# samples: 16 MB. Peak memory is a few times this per dask worker.
+_CHUNK_VALUES = 2**21
+
+
+def _index(value: Any) -> int:
+    """Accept Python and numpy integers, but not bools or floats."""
+    if isinstance(value, (bool, numpy.bool_)):
+        # pydantic validators report ValueError, not TypeError
+        raise ValueError("must be an integer")  # noqa: TRY004
+    try:
+        return operator.index(value)
+    except TypeError as error:
+        raise ValueError("must be an integer") from error
+
+
+def _tolist(value: Any) -> Any:
+    return value.tolist() if isinstance(value, numpy.ndarray) else value
+
+
+def _unique_array(values: list[float]) -> numpy.ndarray:
+    if len(set(values)) != len(values):
+        raise ValueError("must be unique")
+    return numpy.array(values)
+
+
+_Int = Annotated[int, BeforeValidator(_index)]
+_NonNegative = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+_Quantiles = Annotated[
+    list[Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]],
+    BeforeValidator(_tolist),
+    Field(min_length=1),
+    AfterValidator(_unique_array),
+]
+_ReturnPeriods = Annotated[
+    list[Annotated[float, Field(ge=1, allow_inf_nan=False)]],
+    BeforeValidator(_tolist),
+    Field(min_length=1),
+    AfterValidator(_unique_array),
+]
+_validate = validate_call(
+    config=ConfigDict(arbitrary_types_allowed=True, validate_default=True)
+)
+
+
+class DamageModel(BaseModel):
+    """Uncertainty model for :func:`sample_direct_damages`.
+
+    In the equations below, ``Z`` denotes a standard normal draw. Each
+    simulation sample chooses one curve and draws ``Z_system``, shared by all
+    assets. Each asset draws ``Z_hazard``, ``Z_damage`` and ``Z_cost``, shared
+    by its splits and events. For a split with central intensity ``x`` in an
+    event:
+
+    - hazard ``h = max(0, x * (1 + hazard_cv * Z_hazard))``
+    - damage fraction
+      ``f = clip(curve(h) * exp(eta_sd * Z_damage - eta_sd**2 / 2), 0, 1)``
+    - unit cost ``u = max(0, cost_mean * max(0, 1 + cost_systemic_cv *
+      Z_system) * (1 + cost_asset_cv * Z_cost))``
+    - damage cost ``f * quantity * u``
+
+    Both cost stages are clamped at zero, so the mean unit cost can differ
+    from ``cost_mean``. To give assets different baseline costs, scale their
+    quantity, or sample them with separate models.
+
+    Attributes
+    ----------
+    curves : dict[str, PiecewiseLinearDamageCurve]
+        Damage curves available for sampling, by identifier.
+    curve_weights : dict[str, float]
+        Non-negative relative selection weight of each curve, with the same
+        keys as ``curves`` and a positive total.
+    cost_mean : float
+        Baseline cost per unit of quantity. For a point with quantity 1, this
+        is the whole-asset cost; for lines and polygons, value is assumed
+        uniformly distributed per unit length or area.
+    cost_systemic_cv : float, default 0.0
+        Coefficient of variation of the systemic cost factor, before clamping.
+        One dimensionless factor per sample applies to every asset.
+    cost_asset_cv : float, default 0.0
+        Coefficient of variation of each asset's cost factor, before clamping.
+    hazard_cv : float, default 0.0
+        Coefficient of variation of hazard intensity, before clamping.
+    eta_sd : float, default 0.0
+        Standard deviation of the normal damage-noise term.
+    """
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
+
+    curves: Annotated[dict[str, PiecewiseLinearDamageCurve], Field(min_length=1)]
+    curve_weights: dict[str, _NonNegative]
+    cost_mean: _NonNegative
+    cost_systemic_cv: _NonNegative = 0.0
+    cost_asset_cv: _NonNegative = 0.0
+    hazard_cv: _NonNegative = 0.0
+    eta_sd: _NonNegative = 0.0
+
+    @model_validator(mode="after")
+    def _check_curve_weights(self) -> "DamageModel":
+        if set(self.curve_weights) != set(self.curves):
+            raise ValueError("curve_weights keys must match curves")
+        if sum(self.curve_weights.values()) <= 0:
+            raise ValueError("curve_weights must have a positive sum")
+        return self
+
+    @property
+    def curve_probabilities(self) -> dict[str, float]:
+        """Curve weights normalised to sum to one, in ``curves`` order."""
+        total = sum(self.curve_weights.values())
+        return {key: self.curve_weights[key] / total for key in self.curves}
+
+
+def _uniform_draws(
+    seed: int, stream: str, words: numpy.ndarray, flag: int, n: int
+) -> numpy.ndarray:
+    """Draw ``n`` uniforms in (0, 1) for each counter word: (len(words), n).
+
+    Each row comes from Philox4x64 with key ``(seed, stream id)`` and counter
+    ``(0, 0, word, flag)``, so it depends only on these and not on the other
+    rows. Each uniform uses one 64-bit output: ``((x >> 12) + 0.5) / 2**52``.
+    """
+    key = numpy.array([seed, _STREAM_IDS[stream]], dtype=numpy.uint64)
+    counter = numpy.array([0, 0, 0, flag], dtype=numpy.uint64)
+    raw = numpy.empty((len(words), n), dtype=numpy.uint64)
+    for i, word in enumerate(words):
+        counter[2] = word
+        raw[i] = numpy.random.Philox(key=key, counter=counter).random_raw(n)
+    raw >>= numpy.uint64(12)
+    uniforms = raw.astype(float)
+    uniforms += 0.5
+    uniforms *= 2.0**-52
+    return uniforms
+
+
+def _normal_draws(seed, stream, words, flag, n):
+    return ndtri(_uniform_draws(seed, stream, words, flag, n))
+
+
+def _asset_keys(asset_id: numpy.ndarray) -> numpy.ndarray:
+    """A stable 64-bit key for each asset identifier."""
+    if pandas.isna(asset_id).any():
+        raise ValueError("asset_id must not be missing")
+    keys = pandas.util.hash_array(asset_id)
+    if len(numpy.unique(keys)) != len(pandas.unique(asset_id)):
+        # For example 1 and "1": object arrays hash their string forms
+        raise ValueError("asset_id values must have distinct keys")
+    return keys
+
+
+def _check_values(values: numpy.ndarray, name: str) -> None:
+    if not (numpy.isfinite(values).all() and (values >= 0).all()):
+        raise ValueError(f"{name} must be finite and non-negative")
+
+
+@numba.njit(inline="always")
+def _interpolate(h, xs, ys, k, below, above):  # pragma: no cover (compiled)
+    """Piecewise-linear interpolation through ``k`` points, as
+    :class:`PiecewiseLinearDamageCurve`: ``below`` and ``above`` the ends."""
+    if h < xs[0]:
+        return below
+    if h > xs[k - 1]:
+        return above
+    if k == 1:
+        return ys[0]
+    m = 1
+    while xs[m] < h:  # xs[m - 1] < h <= xs[m]
+        m += 1
+    w = (h - xs[m - 1]) / (xs[m] - xs[m - 1])
+    return ys[m - 1] + w * (ys[m] - ys[m - 1])
+
+
+@numba.njit(nogil=True, cache=True)
+def _fraction_kernel(
+    x, hazard_factor, noise, choice, xs, ys, k, below, above
+):  # pragma: no cover (compiled)
+    """Damage fraction samples (r, e, n) from intensity x (r, e), in one pass.
+
+    ``hazard_factor`` and ``noise`` are (r, n), or (0, 0) without hazard or
+    damage-noise uncertainty; ``choice`` (n,) is each sample's curve; curve
+    ``c`` has ``k[c]`` points ``xs[c]``, ``ys[c]``.
+    """
+    r, e = x.shape
+    n = choice.shape[0]
+    uncertain, noisy = hazard_factor.shape[0] > 0, noise.shape[0] > 0
+    fraction = numpy.empty((r, e, n))
+    certain = numpy.empty(xs.shape[0])
+    for i in range(r):
+        for t in range(e):
+            if not uncertain:
+                # The same hazard in every sample: interpolate once per curve
+                for c in range(xs.shape[0]):
+                    certain[c] = _interpolate(
+                        x[i, t], xs[c], ys[c], k[c], below[c], above[c]
+                    )
+            for j in range(n):
+                c = choice[j]
+                if uncertain:
+                    h = max(0.0, x[i, t] * hazard_factor[i, j])
+                    f = _interpolate(h, xs[c], ys[c], k[c], below[c], above[c])
+                else:
+                    f = certain[c]
+                if noisy:
+                    f *= noise[i, j]
+                fraction[i, t, j] = min(1.0, max(0.0, f))
+    return fraction
+
+
+def _curve_tables(curves: list[PiecewiseLinearDamageCurve]) -> tuple:
+    """The curves' points as padded arrays for :func:`_fraction_kernel`."""
+    points = []
+    for curve in curves:
+        x = curve.intensity.to_numpy(dtype=float)
+        y = curve.damage.to_numpy(dtype=float)
+        order = numpy.argsort(x, kind="stable")
+        points.append((x[order], y[order]))
+    k = numpy.array([len(x) for x, _ in points])
+    xs = numpy.stack([numpy.pad(x, (0, k.max() - len(x)), "edge") for x, _ in points])
+    ys = numpy.stack([numpy.pad(y, (0, k.max() - len(y)), "edge") for _, y in points])
+    # Beyond the ends, the curve's damage bounds, as its interp1d fill_value
+    below = numpy.array([y.min() for _, y in points])
+    above = numpy.array([y.max() for _, y in points])
+    return xs, ys, k, below, above
+
+
+class _Sampler:
+    """Draws for one call, computed chunk by chunk.
+
+    Systemic draws are made once, here. Local draws are keyed by asset, so a
+    chunk's samples depend only on its own intensity and asset keys.
+    """
+
+    def __init__(self, model: DamageModel, n: int, seed: int, systemic_key):
+        self.model, self.n, self.seed = model, n, seed
+        if systemic_key is None:
+            systemic = numpy.zeros(1, dtype=numpy.uint64), _COUNTER_SYSTEMIC
+        else:
+            word = numpy.array([systemic_key % 2**64], dtype=numpy.uint64)
+            systemic = word, _COUNTER_SYSTEMIC_KEYED
+        self.curves = list(model.curves.values())
+        if len(self.curves) > 1:
+            cdf = numpy.cumsum(list(model.curve_probabilities.values()))
+            cdf[-1] = 1.0
+            u = _uniform_draws(seed, "curve", *systemic, n)[0]
+            choice = numpy.searchsorted(cdf, u, side="right")
+        else:
+            choice = numpy.zeros(n, dtype=numpy.intp)
+        self.choice = choice
+        self.tables = _curve_tables(self.curves)
+        self.systemic_multiplier = numpy.ones(n)
+        if model.cost_systemic_cv > 0:
+            z = _normal_draws(seed, "system", *systemic, n)[0]
+            self.systemic_multiplier = numpy.maximum(
+                0.0, 1.0 + model.cost_systemic_cv * z
+            )
+        # If no curve damages at zero intensity, dry splits need no work
+        self.skip_dry = all(
+            (numpy.asarray(c.damage_fraction(numpy.zeros(1)), dtype=float) <= 0).all()
+            for c in self.curves
+        )
+
+    def _draws(self, stream: str, keys: numpy.ndarray) -> numpy.ndarray:
+        """Normal draws for each key, (len(keys), n)."""
+        unique, inverse = numpy.unique(keys, return_inverse=True)
+        return _normal_draws(self.seed, stream, unique, _COUNTER_LOCAL, self.n)[inverse]
+
+    def damage_fraction(self, intensity, key):
+        """(..., e) intensity and (...) keys -> (..., e, n) damage fraction."""
+        _check_values(intensity, "intensity")
+        n = self.n
+        shape, n_event = intensity.shape[:-1], intensity.shape[-1]
+        intensity = intensity.reshape(-1, n_event)
+        keys = numpy.broadcast_to(key, shape).reshape(-1)
+        rows = (
+            numpy.flatnonzero((intensity > 0).any(axis=1))
+            if self.skip_dry
+            else numpy.arange(len(intensity))
+        )
+        if 0 < len(rows) == len(intensity):
+            fraction = self._fraction(intensity, keys)
+        else:
+            fraction = numpy.zeros((len(intensity), n_event, n))
+            if len(rows):
+                fraction[rows] = self._fraction(intensity[rows], keys[rows])
+        return fraction.reshape(*shape, n_event, n)
+
+    def _fraction(self, x, keys):
+        """(r, e) intensity and (r,) keys -> (r, e, n)."""
+        model = self.model
+        factor = noise = numpy.empty((0, 0))
+        if model.hazard_cv > 0:
+            factor = 1.0 + model.hazard_cv * self._draws("hazard", keys)
+        if model.eta_sd > 0:
+            z = self._draws("damage", keys)
+            noise = numpy.exp(model.eta_sd * z - 0.5 * model.eta_sd**2)
+        x = numpy.ascontiguousarray(x, dtype=float)
+        return _fraction_kernel(x, factor, noise, self.choice, *self.tables)
+
+    def unit_cost(self, key):
+        """(...) keys -> (..., n) cost per unit of quantity."""
+        model = self.model
+        cost = model.cost_mean * numpy.broadcast_to(
+            self.systemic_multiplier, (*key.shape, self.n)
+        )
+        if model.cost_asset_cv > 0:
+            z = self._draws("cost", key.reshape(-1)).reshape(*key.shape, self.n)
+            cost = cost * (1.0 + model.cost_asset_cv * z)
+        return numpy.maximum(0.0, cost)
+
+
+@_validate
+def sample_direct_damages(
+    exposure: xarray.Dataset,
+    model: DamageModel,
+    *,
+    n_samples: Annotated[_Int, Field(gt=0)] = 1000,
+    seed: Annotated[_Int, Field(ge=0, lt=2**64)],
+    systemic_key: Annotated[_Int, Field(ge=-(2**63), lt=2**64)] | None = None,
+) -> xarray.Dataset:
+    """Sample direct damages of asset splits under the uncertainty model.
+
+    Returns lazy, dask-backed samples for every split. Sum them to assets
+    with :func:`sum_by_asset`, or to a total with ``.sum("split")``, sample
+    by sample, then summarise with :func:`summarise_samples` and
+    :func:`expected_annual_damage`. Compute related summaries in one
+    ``dask.compute`` call, so samples are drawn once.
+
+    Parameters
+    ----------
+    exposure : xarray.Dataset
+        Asset splits, with:
+
+        - ``intensity``, the central hazard intensity, with dimensions
+          ``split`` and ``event`` and any others, for example ``scenario``.
+          Must be finite and non-negative: the caller decides what missing
+          data means.
+        - ``quantity``, the non-negative quantity of each split in the units
+          of the cost (count, length or area), on a subset of the dimensions
+          of ``intensity`` other than ``event``.
+        - ``asset_id``, the identifier of each split's asset, on ``split``.
+          Identifiers key the asset's random draws, so must be stable.
+
+        Coordinates, such as ``return_period`` on ``event``, are kept.
+    model : DamageModel
+        Damage curves, cost and uncertainty parameters.
+    n_samples : int, default 1000
+        Number of simulation samples.
+    seed : int
+        Seed in [0, 2**64) for all random streams.
+    systemic_key : int or None, default None
+        Optional key, in [-2**63, 2**64), for the curve choice and systemic
+        cost draws. With None these draws depend only on ``seed``, so they
+        are shared by every call with the same seed (perfectly correlated
+        across asset types, layers and hazards). With an integer they also
+        depend on the key, so for example a different key per asset type
+        gives independent systemic draws per type.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``damage_fraction`` and ``damage_cost``, with the dimensions of
+        ``intensity`` and ``sample``; ``unit_cost`` with the dimensions of
+        ``asset_id`` and ``sample``. Attributes record the seed and model.
+
+    Raises
+    ------
+    ValueError
+        If any input is invalid. Intensity and quantity values are checked
+        now if in memory, otherwise when computed.
+
+    Notes
+    -----
+    Random draws are keyed rather than sequential. Each stream (``curve``,
+    ``system``, ``hazard``, ``damage``, ``cost``) is a Philox4x64
+    counter-based generator with key ``(seed, stream id)``. The per-asset
+    streams (hazard, damage, cost) start at counter ``(0, 0, asset key, 0)``,
+    where the asset key is a 64-bit hash of ``asset_id``. The systemic streams
+    (curve choice, systemic cost) start at counter ``(0, 0, 0, 1)``, or
+    ``(0, 0, systemic_key, 2)`` when a key is given. Each uniform uses one
+    64-bit output, ``((x >> 12) + 0.5) / 2**52``, in (0, 1). Normals are its
+    inverse normal CDF. Curve choice is the inverse CDF of the normalised
+    weights. So:
+
+    - an asset's draws depend only on ``(seed, asset_id, n_samples)``, not on
+      the other splits, their order or chunks; and the first ``m`` samples
+      are the same for any ``n_samples >= m``
+    - scenarios use common random numbers: an asset gets the same draws in
+      every scenario, whether a dimension of ``intensity`` or a separate call,
+      so differences between scenarios reflect the hazard rather than
+      sampling noise
+    - samples from separate calls (chunks of assets, asset types, layers)
+      with the same seed and ``systemic_key`` share curve choice and systemic
+      draws at each sample index, so they can be summed and then summarised
+
+    Damage fractions carry no cost uncertainty. If every curve gives zero
+    damage at zero intensity, splits with zero intensity in every event are
+    not computed: their samples are exact zeros.
+
+    Samples are computed in chunks of splits of about 16 MB each, so memory
+    depends on the number of dask workers, not the number of splits.
+    """
+    for name in ("intensity", "quantity", "asset_id"):
+        if name not in exposure.variables:
+            raise ValueError(f"exposure must have a {name} variable")
+    intensity, quantity = exposure["intensity"], exposure["quantity"]
+    if not {"split", "event"} <= set(intensity.dims):
+        raise ValueError("intensity must have dimensions split and event")
+    if exposure["asset_id"].dims != ("split",):
+        raise ValueError("asset_id must have dimension split")
+    if not set(quantity.dims) <= set(intensity.dims) - {"event"}:
+        raise ValueError("quantity dimensions must be intensity dimensions, not event")
+    for array in (intensity, quantity):
+        if not array.chunks:  # in memory
+            _check_values(array.values, array.name)
+
+    asset_id = exposure["asset_id"].values  # labels, in memory
+    key = xarray.DataArray(_asset_keys(asset_id), dims="split")
+    sampler = _Sampler(model, n_samples, seed, systemic_key)
+    other = intensity.sizes.keys() - {"split", "event"}
+    values_per_split = n_samples * intensity.size // max(1, intensity.sizes["split"])
+    split_chunk = max(1, _CHUNK_VALUES // max(1, values_per_split))
+    chunks = {"split": _split_chunks(asset_id, split_chunk)}
+    chunks |= dict.fromkeys(other | {"event"}, -1)
+
+    def chunked(array):  # data only: coordinates stay as given
+        array = array.drop_vars(array.coords)
+        return array.chunk({dim: chunks[dim] for dim in array.dims})
+
+    fraction = xarray.apply_ufunc(
+        sampler.damage_fraction,
+        chunked(intensity),
+        chunked(key),
+        input_core_dims=[["event"], []],
+        output_core_dims=[["event", "sample"]],
+        dask="parallelized",
+        output_dtypes=[float],
+        dask_gufunc_kwargs={"output_sizes": {"sample": n_samples}},
+    )
+    unit_cost = xarray.apply_ufunc(
+        sampler.unit_cost,
+        chunked(key),
+        output_core_dims=[["sample"]],
+        dask="parallelized",
+        output_dtypes=[float],
+        dask_gufunc_kwargs={"output_sizes": {"sample": n_samples}},
+    )
+    quantity = xarray.apply_ufunc(
+        partial(_checked, name="quantity"), chunked(quantity), dask="parallelized"
+    )
+    samples = xarray.Dataset(
+        {
+            "damage_fraction": fraction,
+            # One pass over the samples, not two
+            "damage_cost": fraction * (quantity * unit_cost),
+            "unit_cost": unit_cost,
+        }
+    )
+    model_json = model.model_dump(exclude={"curves", "curve_weights"})
+    model_json["curve_weights"] = model.curve_probabilities
+    attrs = {"seed": seed, "n_samples": n_samples, "model": json.dumps(model_json)}
+    if systemic_key is not None:
+        attrs["systemic_key"] = systemic_key
+    return (
+        samples.assign_coords(exposure.coords)
+        .assign_coords(asset_id=("split", asset_id), sample=numpy.arange(n_samples))
+        .assign_attrs(attrs)
+    )
+
+
+def _split_chunks(asset_id: numpy.ndarray, size: int) -> int | tuple[int, ...]:
+    """Chunks of about ``size`` splits, ending between assets if splits are
+    grouped by asset, so that each asset is in one chunk."""
+    n = len(asset_id)
+    starts = numpy.flatnonzero(numpy.r_[True, asset_id[1:] != asset_id[:-1]])
+    if n == 0 or len(starts) != len(pandas.unique(asset_id)):
+        return size  # not grouped by asset
+    # The first asset start at or after each multiple of size
+    index = numpy.searchsorted(starts, numpy.arange(size, n, size))
+    bounds = starts[index[index < len(starts)]]
+    return tuple(numpy.diff(numpy.unique(numpy.r_[0, bounds, n])).tolist())
+
+
+def _checked(values: numpy.ndarray, name: str) -> numpy.ndarray:
+    _check_values(values, name)
+    return values
+
+
+def sum_by_asset(samples: xarray.DataArray, asset_id: Hashable = "asset_id"):
+    """Sum samples over splits to assets, sample by sample.
+
+    The result has an ``asset_id`` dimension, with sorted labels, in place of
+    ``split``. For dask-backed samples, it is fastest when splits are grouped
+    by asset: :func:`sample_direct_damages` then puts each asset in one chunk.
+    """
+    labels = samples[asset_id]
+    if labels.chunks:
+        labels = labels.compute()
+        samples = samples.assign_coords({asset_id: labels})
+    method = "cohorts"
+    if samples.chunks:
+        # Each asset in one chunk: sum within chunks, with nothing to combine
+        sizes = samples.chunksizes["split"]
+        chunk = numpy.repeat(numpy.arange(len(sizes)), sizes)
+        if (pandas.Series(chunk).groupby(labels.values).nunique() == 1).all():
+            method = "blockwise"
+    # Samples have no NaN: skipping it would cost a pass
+    return samples.groupby(asset_id).sum(method=method, skipna=False)
+
+
+def _quantiles(samples: numpy.ndarray, quantiles, overwrite=False) -> numpy.ndarray:
+    """Quantiles over the last axis, (..., n) -> (..., q), equal to numpy's
+    default (linear) method. One sort is faster than ``numpy.quantile``,
+    whose partitions are slow on the many ties of discrete samples."""
+    samples = samples if overwrite else samples.copy()
+    samples.sort(axis=-1)  # NaN sorts last
+    position = (samples.shape[-1] - 1) * numpy.asarray(quantiles)
+    lo = numpy.floor(position).astype(int)
+    hi = numpy.minimum(lo + 1, samples.shape[-1] - 1)
+    a, b = samples[..., lo], samples[..., hi]
+    t = position - lo
+    # numpy.quantile's interpolation, for identical rounding
+    values = numpy.where(t >= 0.5, b - (b - a) * (1 - t), a + (b - a) * t)
+    values[numpy.isnan(samples[..., -1])] = numpy.nan
+    return values
+
+
+@_validate
+def summarise_samples(
+    samples: xarray.DataArray | xarray.Dataset,
+    quantiles: _Quantiles = (0.05, 0.5, 0.95),
+    dim: Hashable = "sample",
+) -> xarray.DataArray | xarray.Dataset:
+    """Calculate quantiles of samples over a dimension.
+
+    Equal to ``samples.quantile(quantiles, dim)``, but faster on the many
+    ties of discrete samples, and with ``quantile`` as the last dimension.
+
+    Parameters
+    ----------
+    samples : xarray.DataArray or xarray.Dataset
+        Samples, for example from :func:`sample_direct_damages`.
+    quantiles : Sequence[float], default (0.05, 0.5, 0.95)
+        Unique quantiles in [0, 1].
+    dim : Hashable, default "sample"
+        Dimension to summarise, with at least one sample.
+
+    Returns
+    -------
+    xarray.DataArray or xarray.Dataset
+        Quantiles, with ``quantile`` in place of ``dim``. Slices containing
+        NaN give NaN.
+    """
+    if not samples.sizes.get(dim):
+        raise ValueError(f"samples must have at least one sample on {dim}")
+    return xarray.apply_ufunc(
+        _quantiles,
+        samples,
+        input_core_dims=[[dim]],
+        output_core_dims=[["quantile"]],
+        kwargs={"quantiles": quantiles},
+        dask="parallelized",
+        output_dtypes=[float],
+        dask_gufunc_kwargs={
+            "output_sizes": {"quantile": len(quantiles)},
+            "allow_rechunk": True,
+        },
+    ).assign_coords(quantile=quantiles)
+
+
+@_validate
+def _ead_weights(return_periods: _ReturnPeriods) -> numpy.ndarray:
+    """The EAD weight of each event: EAD is linear in event damages."""
+    p = 1.0 / return_periods
+    order = numpy.argsort(p, kind="stable")
+    weights = numpy.empty(len(p))
+    weights[order] = _integrate_sorted_ead(numpy.eye(len(p)), p[order])
+    return weights
+
+
+def expected_annual_damage(
+    damage: xarray.DataArray, dim: Hashable = "event"
+) -> xarray.DataArray:
+    """Integrate damage over events to expected annual damage (EAD).
+
+    Damage is assumed linear in the natural logarithm of annual exceedance
+    probability (AEP) between events, integrated analytically, with constant
+    extrapolation from the rarest event to zero probability and no
+    extrapolation beyond the most frequent event. Integrate samples, then
+    summarise: quantiles of EAD are not EAD of quantiles.
+
+    Parameters
+    ----------
+    damage : xarray.DataArray
+        Damage, with a ``return_period`` coordinate on ``dim``: return
+        periods of the events in years, in any order, finite, unique and at
+        least one year. Return period is taken as ``1 / AEP``. If the hazard
+        data instead defines return period R as the mean recurrence interval
+        of events exceeding a threshold, convert it: for example, for a
+        Poisson process R = 2 years is AEP ~0.393 or return period ~2.54.
+    dim : Hashable, default "event"
+        Dimension of the events.
+
+    Returns
+    -------
+    xarray.DataArray
+        EAD, without ``dim``.
+    """
+    if "return_period" not in damage.coords or damage["return_period"].dims != (dim,):
+        raise ValueError(f"damage must have a return_period coordinate on {dim}")
+    weights = _ead_weights(return_periods=damage["return_period"].values)
+    return xarray.dot(
+        damage.drop_vars("return_period"), xarray.DataArray(weights, dims=dim), dim=dim
+    )

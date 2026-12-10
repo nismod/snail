@@ -24,13 +24,18 @@ keywords = []
 requires-python = ">=3.11"
 dependencies = [
     "dask[array]",
+    # dask-backed groupby reductions, for sum_by_asset
+    "flox",
     # GeoSeries.to_arrow / from_arrow, for GeoArrow exchange with the extension
     "geopandas>=1.0",
     "igraph",
     "matplotlib",
+    # compiled kernels for damage sampling
+    "numba",
     "numpy",
     "openpyxl",
     "pandera",
+    "pydantic>=2",
     # GeoSeries.to_arrow / from_arrow require pyarrow >= 14
     "pyarrow>=14",
     "pyogrio",
