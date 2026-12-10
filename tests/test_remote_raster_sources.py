@@ -19,7 +19,6 @@ from shapely.geometry import Point
 from snail.io import read_raster_metadata
 from snail.overlay import overlay_raster
 
-
 TEST_REMOTE_RASTER = os.environ.get("SNAIL_TEST_REMOTE_RASTER", None) is not None
 
 
@@ -46,7 +45,10 @@ def _assert_values_match(actual, expected):
     )
 
 
-@pytest.mark.skipif(not TEST_REMOTE_RASTER, reason="Environment variable SNAIL_TEST_REMOTE_RASTER not set")
+@pytest.mark.skipif(
+    not TEST_REMOTE_RASTER,
+    reason="Environment variable SNAIL_TEST_REMOTE_RASTER not set",
+)
 @pytest.mark.skipif(
     not _gdal_has_driver("Parquet"),
     reason="GDAL has no Parquet driver, which the GTI index needs (pip wheels omit it)",
@@ -61,11 +63,19 @@ def test_large_geotiff_source_matches_direct_window_reads():
         assert dataset.width > 0 and dataset.height > 0
         band = dataset.indexes[0]
         cells = _sample_cells(dataset.width, dataset.height)
-        points = [Point(*xy(dataset.transform, row, col, offset="center")) for col, row in cells]
-        expected = [dataset.read(band, window=((row, row + 1), (col, col + 1)))[0, 0] for col, row in cells]
+        points = [
+            Point(*xy(dataset.transform, row, col, offset="center"))
+            for col, row in cells
+        ]
+        expected = [
+            dataset.read(band, window=((row, row + 1), (col, col + 1)))[0, 0]
+            for col, row in cells
+        ]
         crs = dataset.crs
 
-    features = geopandas.GeoDataFrame({"sample": range(len(points))}, geometry=points, crs=crs)
+    features = geopandas.GeoDataFrame(
+        {"sample": range(len(points))}, geometry=points, crs=crs
+    )
     grid, bands = read_raster_metadata(source)
     assert grid.width > 0 and grid.height > 0
     assert band in bands
@@ -103,7 +113,10 @@ def _open_gcs_zarr_dataarray(source, variable):
             data = data.rio.write_crs("EPSG:4326")
         # Pick single element from dimension
         for dimension in tuple(data.dims):
-            if dimension not in (data.rio.x_dim, data.rio.y_dim) and data.sizes[dimension] > 1:
+            if (
+                dimension not in (data.rio.x_dim, data.rio.y_dim)
+                and data.sizes[dimension] > 1
+            ):
                 data = data.isel({dimension: 0})
         return dataset, data.squeeze(drop=True), filesystem
     except Exception:
@@ -136,11 +149,13 @@ def _close_gcs_filesystem(filesystem):
         loop.run_until_complete(session.close())
 
 
-@pytest.mark.skipif(not TEST_REMOTE_RASTER, reason="Environment variable SNAIL_TEST_REMOTE_RASTER not set")
+@pytest.mark.skipif(
+    not TEST_REMOTE_RASTER,
+    reason="Environment variable SNAIL_TEST_REMOTE_RASTER not set",
+)
 def test_large_zarr_source_matches_direct_cell_values():
     source = (
-        "gs://cmip6/CMIP6/CMIP/AS-RCEC/TaiESM1/1pctCO2/r1i1p1f1/"
-        "Amon/hfls/gn/v20200225/"
+        "gs://cmip6/CMIP6/CMIP/AS-RCEC/TaiESM1/1pctCO2/r1i1p1f1/Amon/hfls/gn/v20200225/"
     )
 
     dataset = None
@@ -150,11 +165,18 @@ def test_large_zarr_source_matches_direct_cell_values():
         grid, bands = read_raster_metadata(data)
         cells = _sample_cells(grid.width, grid.height)
         points = [
-            Point(*(grid.transform[0] * (col + 0.5) + grid.transform[2],
-                    grid.transform[4] * (row + 0.5) + grid.transform[5]))
+            Point(
+                *(
+                    grid.transform[0] * (col + 0.5) + grid.transform[2],
+                    grid.transform[4] * (row + 0.5) + grid.transform[5],
+                )
+            )
             for col, row in cells
         ]
-        expected = [data.isel({data.rio.x_dim: col, data.rio.y_dim: row}).compute().item() for col, row in cells]
+        expected = [
+            data.isel({data.rio.x_dim: col, data.rio.y_dim: row}).compute().item()
+            for col, row in cells
+        ]
         features = geopandas.GeoDataFrame(
             {"sample": range(len(points))}, geometry=points, crs=grid.crs
         )

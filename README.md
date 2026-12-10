@@ -187,6 +187,8 @@ Optional columns in the rasters CSV:
 Use `--max-raster-memory-mb` with `snail process` to tune each raster read
 buffer (the default is 256 MiB), and `--batch-size` to tune streamed feature
 and split batches (the default is 65,536 rows).
+Use `--threads` to read raster windows in several threads (the default is
+1); each thread holds at most one read buffer.
 
 ### Transform
 

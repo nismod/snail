@@ -110,9 +110,7 @@ def _split_schema(schema, index_i, index_j):
     for field in schema:
         if field.name in replaced:
             continue
-        fields.append(
-            _wkb_field(field) if field.name == geometry.name else field
-        )
+        fields.append(_wkb_field(field) if field.name == geometry.name else field)
     fields.extend(
         [
             pyarrow.field("split", pyarrow.int64(), nullable=False),
@@ -269,6 +267,7 @@ def _attribute_arrow_stage(
     index_j,
     max_raster_memory_mb,
     layouts,
+    threads=1,
 ):
     source = _arrow_reader(source)
     invalid = [band for band in bands if band not in layouts]
@@ -281,17 +280,21 @@ def _attribute_arrow_stage(
         band_column_name(column, band, len(all_bands)): band for band in bands
     }
 
+    # threaded reads open the raster once per worker, so they need its path
+    threaded = threads > 1 and isinstance(raster, (str, PathLike))
+
     def batches():
         with _open_raster(raster) as dataset:
             for batch in source:
                 frame = geopandas.GeoDataFrame.from_arrow(batch)
                 values = read_raster_values_for_splits(
                     frame,
-                    dataset,
+                    raster if threaded else dataset,
                     bands,
                     index_i,
                     index_j,
                     max_raster_memory_mb,
+                    threads,
                 )
                 arrays = []
                 for field in output_schema:
@@ -327,6 +330,7 @@ def iter_overlay_raster_batches(
     *,
     max_raster_memory_mb: int = 256,
     split_batch_size: int = STREAM_BATCH_SIZE,
+    threads: int = 1,
 ) -> pyarrow.RecordBatchReader:
     """Lazily split Arrow feature batches and attribute one raster."""
     if max_raster_memory_mb <= 0:
@@ -349,6 +353,7 @@ def iter_overlay_raster_batches(
         "index_j",
         max_raster_memory_mb,
         layouts,
+        threads,
     )
 
 
@@ -358,6 +363,7 @@ def iter_overlay_rasters_batches(
     *,
     max_raster_memory_mb: int = 256,
     split_batch_size: int = STREAM_BATCH_SIZE,
+    threads: int = 1,
 ) -> pyarrow.RecordBatchReader:
     """Lazily split Arrow batches over all grids and attribute all rasters."""
     if max_raster_memory_mb <= 0:
@@ -406,6 +412,7 @@ def iter_overlay_rasters_batches(
             f"j_{raster.grid_id}",
             max_raster_memory_mb,
             layouts,
+            threads,
         )
     return result
 
@@ -416,6 +423,7 @@ def overlay_raster(
     bands: list[int] | None = None,
     column: str | None = None,
     max_raster_memory_mb: int = 256,
+    threads: int = 1,
 ) -> geopandas.GeoDataFrame:
     """Split features along a raster grid and attribute cell values
 
@@ -434,6 +442,9 @@ def overlay_raster(
         under "{column}_band_{n}" for each band n.
     max_raster_memory_mb : int
         Maximum size, in MiB, of each application-managed raster read buffer.
+    threads : int
+        Threads reading raster windows from a raster path (default 1). Peak
+        buffer memory is up to ``threads * max_raster_memory_mb``.
 
     Returns
     -------
@@ -452,6 +463,7 @@ def overlay_raster(
                 bands,
                 column,
                 max_raster_memory_mb=max_raster_memory_mb,
+                threads=threads,
             ).read_all()
         )
 
@@ -464,7 +476,11 @@ def overlay_raster(
     splits = split_features(features, grid)
     if isinstance(raster, (str, PathLike)) or _is_rasterio_dataset(raster):
         values = read_raster_values_for_splits(
-            splits, raster, bands, max_raster_memory_mb=max_raster_memory_mb
+            splits,
+            raster,
+            bands,
+            max_raster_memory_mb=max_raster_memory_mb,
+            threads=threads,
         )
     else:
         values = {
@@ -489,6 +505,7 @@ def overlay_rasters(
     features: geopandas.GeoDataFrame,
     rasters: list | pandas.DataFrame,
     max_raster_memory_mb: int = 256,
+    threads: int = 1,
 ) -> geopandas.GeoDataFrame:
     """Split features along multiple raster grids and attribute cell values
 
@@ -505,6 +522,9 @@ def overlay_rasters(
         optional ``bands`` and ``key`` columns select bands and output names.
     max_raster_memory_mb : int
         Maximum size, in MiB, of each application-managed raster read buffer.
+    threads : int
+        Threads reading raster windows from a raster path (default 1). Peak
+        buffer memory is up to ``threads * max_raster_memory_mb``.
 
     Returns
     -------
@@ -524,6 +544,7 @@ def overlay_rasters(
                 features,
                 normalised,
                 max_raster_memory_mb=max_raster_memory_mb,
+                threads=threads,
             ).read_all()
         )
 
@@ -549,6 +570,7 @@ def overlay_rasters(
                 f"i_{raster.grid_id}",
                 f"j_{raster.grid_id}",
                 max_raster_memory_mb,
+                threads,
             )
         else:
             values = {

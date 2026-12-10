@@ -116,6 +116,12 @@ def snail(args=None):
         help="Maximum MiB for each raster attribution read buffer (default: 256)",
     )
     parser_split.add_argument(
+        "--threads",
+        type=int,
+        default=1,
+        help="Threads reading raster windows (default: 1)",
+    )
+    parser_split.add_argument(
         "--batch-size",
         type=int,
         default=65_536,
@@ -159,6 +165,12 @@ def snail(args=None):
         type=int,
         default=256,
         help="Maximum MiB for each raster attribution read buffer (default: 256)",
+    )
+    parser_process.add_argument(
+        "--threads",
+        type=int,
+        default=1,
+        help="Threads reading raster windows (default: 1)",
     )
     parser_process.add_argument(
         "--batch-size",
@@ -253,6 +265,7 @@ def split(args):
                     column=args.column,
                     max_raster_memory_mb=args.max_raster_memory_mb,
                     split_batch_size=args.batch_size,
+                    threads=args.threads,
                 )
             else:
                 splits = iter_split_features_batches(
@@ -296,6 +309,7 @@ def process(args):
             rasters,
             max_raster_memory_mb=args.max_raster_memory_mb,
             batch_size=args.batch_size,
+            threads=args.threads,
         )
 
 
@@ -305,6 +319,7 @@ def _process_layer(
     *,
     max_raster_memory_mb: int = 256,
     batch_size: int = 65_536,
+    threads: int = 1,
 ):
     vector_path = Path(vector_layer.path)
     layer = getattr(vector_layer, "layer", None)
@@ -319,6 +334,7 @@ def _process_layer(
             rasters,
             max_raster_memory_mb=max_raster_memory_mb,
             split_batch_size=batch_size,
+            threads=threads,
         )
         write_feature_batches(with_data, vector_layer.output_path)
 

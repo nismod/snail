@@ -283,3 +283,93 @@ def test_sparse_bigtiff_attributes_distant_values_with_bounded_reads(tmp_path):
     assert attributed["huge"].tolist() == expected
     assert attributed["huge"].dtype == np.dtype("uint8")
     assert len(guarded.windows) == 3
+
+
+def test_reader_reads_only_occupied_blocks_when_tight_window_is_sparse():
+    # the tight window (900 x 900) fits a 64 MiB budget, but only 2 of the 16
+    # native blocks it spans hold a split: read just those two blocks
+    raster = RecordingRaster()
+    splits = pd.DataFrame({"index_i": [1, 900], "index_j": [1, 900]})
+
+    values = read_raster_values_for_splits(
+        splits, raster, [1, 2], max_raster_memory_mb=64
+    )
+
+    assert values[1].tolist() == [1_001_025.0, 1_922_500.0]
+    assert sorted(
+        (w.col_off, w.row_off, w.width, w.height) for w in raster.windows
+    ) == [
+        (0, 0, 256, 256),
+        (768, 768, 256, 256),
+    ]
+
+
+def test_reader_keeps_tight_window_when_most_spanned_blocks_are_occupied():
+    raster = RecordingRaster()
+    # splits in 3 of the 4 blocks spanned by the tight window
+    splits = pd.DataFrame({"index_i": [10, 300, 10], "index_j": [10, 10, 300]})
+
+    read_raster_values_for_splits(splits, raster, [1], max_raster_memory_mb=64)
+
+    assert raster.windows == [Window(10, 10, 291, 291)]
+
+
+@pytest.fixture
+def tiled_raster(tmp_path):
+    data = np.arange(600 * 700, dtype=np.float32).reshape(600, 700)
+    path = tmp_path / "tiled.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=700,
+        height=600,
+        count=1,
+        dtype="float32",
+        transform=from_origin(0, 6, 0.01, 0.01),
+        tiled=True,
+        blockxsize=64,
+        blockysize=64,
+    ) as dst:
+        dst.write(data, 1)
+    return path, data
+
+
+@pytest.mark.parametrize("threads", [2, 8])
+def test_threaded_reads_match_single_thread(tiled_raster, threads):
+    path, data = tiled_raster
+    rng = np.random.default_rng(0)
+    i = rng.integers(-5, 705, 5_000)
+    j = rng.integers(-5, 605, 5_000)
+    splits = pd.DataFrame({"index_i": i, "index_j": j})
+
+    single = read_raster_values_for_splits(splits, path, [1], max_raster_memory_mb=1)
+    threaded = read_raster_values_for_splits(
+        splits, path, [1], max_raster_memory_mb=1, threads=threads
+    )
+
+    assert_series_equal(single[1], threaded[1])
+    inside = (i >= 0) & (i < 700) & (j >= 0) & (j < 600)
+    np.testing.assert_array_equal(
+        threaded[1].to_numpy()[inside], data[j[inside], i[inside]]
+    )
+    assert threaded[1][~inside].isna().all()
+
+
+def test_threads_with_open_dataset_read_in_calling_thread(tiled_raster):
+    path, _ = tiled_raster
+    splits = pd.DataFrame({"index_i": [0, 699], "index_j": [0, 599]})
+    with rasterio.open(path) as dataset:
+        guarded = GuardedDataset(dataset, max_bytes=1024 * 1024)
+        values = read_raster_values_for_splits(splits, guarded, [1], threads=4)
+
+    assert values[1].tolist() == [0.0, 599 * 700 + 699.0]
+    assert guarded.windows
+
+
+def test_threads_must_be_positive(tiled_raster):
+    path, _ = tiled_raster
+    with pytest.raises(ValueError, match="threads"):
+        read_raster_values_for_splits(
+            pd.DataFrame({"index_i": [0], "index_j": [0]}), path, [1], threads=0
+        )

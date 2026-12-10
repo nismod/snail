@@ -20,6 +20,8 @@ from snail.intersection import (
     GridDefinition,
     aggregate_values_to_grid,
     apply_indices,
+    cell_indices,
+    get_indices,
     get_raster_values_for_splits,
     split_geometries,
     split_linestrings,
@@ -689,3 +691,74 @@ def test_split_linestrings_random():
     bounds = splits.geometry.bounds
     assert ((bounds.maxx - bounds.minx) <= 1 + 1e-9).all()
     assert ((bounds.maxy - bounds.miny) <= 1 + 1e-9).all()
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        (1.0, 0.0, 0.0, 0.0, 1.0, 0.0),
+        # north-up, like most GeoTIFFs: negative row height
+        (0.5, 0.0, -10.0, 0.0, -0.25, 7.0),
+        # one-arcsecond continental grid, as in jba-flood-events
+        (1 / 3600, 0.0, -18.0, 0.0, -1 / 3600, 38.0),
+        # sheared
+        (1.0, 0.2, 3.0, 0.1, -1.0, 9.0),
+    ],
+)
+def test_cell_indices_match_per_geometry_get_indices(transform):
+    """The vectorised lookup gives the same cells as the C++ get_cell_indices."""
+    grid = GridDefinition(None, 40, 30, transform)
+    rng = np.random.default_rng(1)
+    corners = np.array(
+        [
+            [
+                transform[2] + transform[0] * c + transform[1] * r,
+                transform[5] + transform[3] * c + transform[4] * r,
+            ]
+            for c, r in [(0, 0), (40, 30)]
+        ]
+    )
+    lo, hi = corners.min(axis=0), corners.max(axis=0)
+    span = hi - lo
+    points = rng.uniform(lo - 0.1 * span, hi + 0.1 * span, (2_000, 2))
+    geoms = list(shapely.points(points)) + list(
+        shapely.linestrings(np.stack([points[:-1], points[1:]], axis=1))
+    )
+    # points exactly on cell corners and edges
+    for c in range(0, 41, 5):
+        for r in range(0, 31, 5):
+            geoms.append(
+                Point(
+                    transform[2] + transform[0] * c + transform[1] * r,
+                    transform[5] + transform[3] * c + transform[4] * r,
+                )
+            )
+    expected = np.array([get_indices(g, grid).to_list() for g in geoms])
+
+    i, j = cell_indices(geoms, grid)
+
+    assert_array_equal(np.column_stack([i, j]), expected)
+
+
+def test_cell_indices_of_empty_and_missing_geometries():
+    grid = GridDefinition(None, 4, 4, (1.0, 0.0, 0.0, 0.0, 1.0, 0.0))
+    i, j = cell_indices([Point(0.5, 0.5), LineString(), None], grid)
+    assert i.tolist() == [0, -1, -1]
+    assert j.tolist() == [0, -1, -1]
+
+
+def test_apply_indices_keeps_attributes_index_and_crs():
+    grid = GridDefinition(None, 4, 4, (1.0, 0.0, 0.0, 0.0, 1.0, 0.0))
+    features = gpd.GeoDataFrame(
+        {"name": ["a", "b"]},
+        geometry=[Point(0.5, 0.5), Point(3.5, 2.5)],
+        index=[10, 20],
+        crs="EPSG:4326",
+    )
+    indexed = apply_indices(features, grid)
+    assert indexed.index.tolist() == [10, 20]
+    assert indexed.crs == features.crs
+    assert indexed[["name", "index_i", "index_j"]].values.tolist() == [
+        ["a", 0, 0],
+        ["b", 3, 2],
+    ]

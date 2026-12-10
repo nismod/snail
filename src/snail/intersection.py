@@ -3,6 +3,7 @@ import math
 import os
 from collections import defaultdict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Union
@@ -14,6 +15,7 @@ import pandas
 import pyarrow
 import rasterio
 import rioxarray  # noqa: F401  # register the xarray .rio accessor
+import shapely
 import xarray
 from shapely.ops import linemerge
 
@@ -596,6 +598,7 @@ def read_raster_values_for_splits(
     index_i: str = "index_i",
     index_j: str = "index_j",
     max_raster_memory_mb: int = 256,
+    threads: int = 1,
 ) -> dict[int, pandas.Series]:
     """Read selected raster bands through bounded rasterio windows.
 
@@ -605,9 +608,19 @@ def read_raster_values_for_splits(
     original order and labels. Index columns use whole-raster coordinates and
     must contain integer values; positive and negative out-of-bounds indices are
     treated as invalid.
+
+    With ``threads`` > 1 and ``raster`` given as a path, windows are read
+    concurrently, each worker thread with its own open dataset (rasterio
+    datasets must not be shared between threads). GDAL releases the GIL while
+    it reads and decompresses, so this scales with the number of windows
+    until storage is the limit. Each thread holds at most one window, so peak
+    buffer memory is up to ``threads * max_raster_memory_mb``. An open dataset
+    is always read from the calling thread.
     """
     if max_raster_memory_mb <= 0:
         raise ValueError("max_raster_memory_mb must be positive")
+    if threads < 1:
+        raise ValueError("threads must be at least 1")
     bands = tuple(dict.fromkeys(int(b) for b in bands))
     if not bands:
         return {}
@@ -657,25 +670,47 @@ def read_raster_values_for_splits(
                     "max_raster_memory_mb is too small to read one pixel "
                     "across the requested bands"
                 )
-            for window, window_positions in _plan_raster_windows(
-                ii,
-                jj,
-                positions,
-                dataset.width,
-                dataset.height,
-                block_h,
-                block_w,
-                max_pixels,
-            ):
-                data = dataset.read(indexes=group, window=window)
-                r0, c0 = int(window.row_off), int(window.col_off)
-                value_positions = row_to_value[window_positions]
-                for k, band in enumerate(group):
-                    result_values[band][value_positions] = data[
-                        k,
-                        jj[window_positions] - r0,
-                        ii[window_positions] - c0,
-                    ]
+            plan = list(
+                _plan_raster_windows(
+                    ii,
+                    jj,
+                    positions,
+                    dataset.width,
+                    dataset.height,
+                    block_h,
+                    block_w,
+                    max_pixels,
+                )
+            )
+
+            def read_windows(source, windows, group=group):
+                # windows serve disjoint split positions, so workers will not
+                # write the same element of result_values
+                for window, window_positions in windows:
+                    data = source.read(indexes=group, window=window)
+                    r0, c0 = int(window.row_off), int(window.col_off)
+                    value_positions = row_to_value[window_positions]
+                    for k, band in enumerate(group):
+                        result_values[band][value_positions] = data[
+                            k,
+                            jj[window_positions] - r0,
+                            ii[window_positions] - c0,
+                        ]
+
+            workers = min(threads, len(plan)) if opener is not None else 1
+            if workers <= 1:
+                read_windows(dataset, plan)
+            else:
+
+                def read_part(part):
+                    with rasterio.open(raster) as source:
+                        read_windows(source, part)
+
+                with ThreadPoolExecutor(workers) as pool:
+                    # list() re-raises the first worker exception, if any
+                    list(
+                        pool.map(read_part, [plan[k::workers] for k in range(workers)])
+                    )
         return {
             band: _build_series(splits.index, positions, values)
             for band, values in result_values.items()
@@ -740,13 +775,34 @@ def _plan_raster_windows(
     block_width,
     max_pixels,
 ):
-    """Plan bounded windows and the split positions served by each window."""
+    """Plan bounded windows and the split positions served by each window.
+
+    One tight window over all positions is used when it fits the budget and
+    at least half of the native blocks it spans hold a position. Otherwise
+    only occupied blocks are read, coalesced into budget-capped rectangles.
+    """
     min_i, max_i = int(ii[positions].min()), int(ii[positions].max())
     min_j, max_j = int(jj[positions].min()), int(jj[positions].max())
     tight_window = rasterio.windows.Window(
         min_i, min_j, max_i - min_i + 1, max_j - min_j + 1
     )
-    if tight_window.width * tight_window.height <= max_pixels:
+    # Why the density test: a batch of split features usually covers a compact
+    # area (features are spatially sorted), so its tight window often fits the
+    # budget, yet most of it can be empty. Reading the whole window then means
+    # decompressing many blocks that no split needs.
+    spanned_blocks = (max_j // block_height - min_j // block_height + 1) * (
+        max_i // block_width - min_i // block_width + 1
+    )
+    occupied_blocks = len(
+        numpy.unique(
+            (jj[positions] // block_height) * (raster_width // block_width + 1)
+            + ii[positions] // block_width
+        )
+    )
+    if (
+        tight_window.width * tight_window.height <= max_pixels
+        and 2 * occupied_blocks >= spanned_blocks
+    ):
         yield tight_window, positions
         return
 
@@ -918,11 +974,48 @@ def apply_indices(
         empty_df[index_j] = numpy.array([], dtype="int64")
         return empty_df
 
-    def f(geom, *_, **__):
-        return get_indices(geom, grid, index_i, index_j)
+    i, j = cell_indices(features.geometry.values, grid)
+    indexed = features.copy()
+    indexed[index_i] = i
+    indexed[index_j] = j
+    return indexed
 
-    indices = features.geometry.apply(f, result_type="expand")
-    return pandas.concat([features, indices], axis="columns")
+
+def cell_indices(
+    geometries, grid: GridDefinition
+) -> tuple[numpy.ndarray, numpy.ndarray]:
+    """Cell (i, j) of the bounding-box midpoint of each geometry, vectorised.
+
+    Matches :func:`get_indices`, which calls the C++ ``get_cell_indices``:
+    the midpoint is nudged by machine epsilon in x and y, mapped through the
+    inverse grid transform (inverted the same way as ``Affine::operator~``)
+    and floored. Cells outside the grid, and empty or missing geometries,
+    get (-1, -1).
+    """
+    bounds = shapely.bounds(numpy.asarray(geometries))
+    epsilon = numpy.finfo(numpy.float64).eps
+    x = (bounds[:, 2] + bounds[:, 0]) * 0.5 + epsilon
+    y = (bounds[:, 3] + bounds[:, 1]) * 0.5 + epsilon
+    a, b, c, d, e, f = (float(v) for v in grid.transform[:6])
+    ideterminant = 1 / (a * e - b * d)
+    inverse_a, inverse_b = e * ideterminant, -b * ideterminant
+    inverse_d, inverse_e = -d * ideterminant, a * ideterminant
+    inverse_c = -c * inverse_a - f * inverse_b
+    inverse_f = -c * inverse_d - f * inverse_e
+    with numpy.errstate(invalid="ignore"):
+        col = numpy.floor(x * inverse_a + y * inverse_b + inverse_c)
+        row = numpy.floor(x * inverse_d + y * inverse_e + inverse_f)
+    outside = ~(
+        numpy.isfinite(col)
+        & numpy.isfinite(row)
+        & (col >= 0)
+        & (row >= 0)
+        & (col < grid.width)
+        & (row < grid.height)
+    )
+    i = numpy.where(outside, -1, numpy.nan_to_num(col)).astype(numpy.int64)
+    j = numpy.where(outside, -1, numpy.nan_to_num(row)).astype(numpy.int64)
+    return i, j
 
 
 def get_indices(
