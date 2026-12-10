@@ -6,7 +6,6 @@ linestring and polygon features, handle single- or multi-band rasters, and
 implicitly reproject features to the raster CRS (and back) if they differ.
 """
 
-import json
 import logging
 from collections import defaultdict
 from os import PathLike
@@ -69,10 +68,24 @@ def _arrow_reader(features, batch_size=STREAM_BATCH_SIZE):
     return pyarrow.RecordBatchReader.from_stream(features)
 
 
+def _extension(field):
+    """Extension name and serialized metadata, from a registered type or field metadata"""
+    if isinstance(field.type, pyarrow.ExtensionType):
+        return (
+            field.type.extension_name.encode(),
+            field.type.__arrow_ext_serialize__(),
+        )
+    metadata = field.metadata or {}
+    return (
+        metadata.get(b"ARROW:extension:name", b""),
+        metadata.get(b"ARROW:extension:metadata"),
+    )
+
+
 def _geometry_field(schema):
     fields = []
     for field in schema:
-        extension = (field.metadata or {}).get(b"ARROW:extension:name", b"")
+        extension, _ = _extension(field)
         if extension.startswith((b"geoarrow.", b"ogc.")):
             fields.append(field)
     if len(fields) != 1:
@@ -80,23 +93,17 @@ def _geometry_field(schema):
     return fields[0]
 
 
-def _wkb_field(field, fallback_crs=None):
-    metadata = dict(field.metadata or {})
-    metadata[b"ARROW:extension:name"] = b"geoarrow.wkb"
-    extension_metadata = json.loads(metadata.get(b"ARROW:extension:metadata", b"{}"))
-    if extension_metadata.get("crs") is None and fallback_crs is not None:
-        import pyproj
-
-        extension_metadata["crs"] = pyproj.CRS.from_user_input(
-            fallback_crs
-        ).to_json_dict()
-        metadata[b"ARROW:extension:metadata"] = json.dumps(extension_metadata).encode()
+def _wkb_field(field):
+    _, extension_metadata = _extension(field)
+    metadata = {b"ARROW:extension:name": b"geoarrow.wkb"}
+    if extension_metadata is not None:
+        metadata[b"ARROW:extension:metadata"] = extension_metadata
     return pyarrow.field(
         field.name, pyarrow.binary(), nullable=False, metadata=metadata
     )
 
 
-def _split_schema(schema, index_i, index_j, fallback_crs=None):
+def _split_schema(schema, index_i, index_j):
     geometry = _geometry_field(schema)
     replaced = {"split", index_i, index_j}
     fields = []
@@ -104,7 +111,7 @@ def _split_schema(schema, index_i, index_j, fallback_crs=None):
         if field.name in replaced:
             continue
         fields.append(
-            _wkb_field(field, fallback_crs) if field.name == geometry.name else field
+            _wkb_field(field) if field.name == geometry.name else field
         )
     fields.extend(
         [
@@ -128,7 +135,7 @@ def _split_arrow_stage(
         raise ValueError("split_batch_size must be positive")
     source = _arrow_reader(source)
     source_geometry = _geometry_field(source.schema)
-    output_schema = _split_schema(source.schema, index_i, index_j, grid.crs)
+    output_schema = _split_schema(source.schema, index_i, index_j)
 
     def batches():
         for source_batch in source:
@@ -654,7 +661,7 @@ def _raster_key(raster) -> str:
         else:
             return "raster"
     stem = Path(str(name)).stem
-    return stem if stem else "raster"
+    return stem or "raster"
 
 
 def _format_key(row, colnames):

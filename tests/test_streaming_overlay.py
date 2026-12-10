@@ -61,6 +61,30 @@ def test_streaming_and_materialized_overlay_are_equivalent(
     assert_geodataframe_equal(streamed, materialized)
 
 
+def test_materialized_overlay_accepts_point_geodataframe(two_band_raster):
+    points = gpd.GeoDataFrame(
+        {"sample": [0]}, geometry=[Point(0.5, 3.5)], crs="EPSG:4326"
+    )
+
+    result = overlay_raster(points, two_band_raster, bands=[1], column="sampled")
+
+    assert result["sampled_band_1"].tolist() == [0.0]
+
+
+def test_point_splitter_output_without_geoarrow_metadata():
+    from snail.intersection import GridDefinition
+
+    points = gpd.GeoDataFrame({"sample_id": [0]}, geometry=[Point(0.5, 3.5)])
+    grid = GridDefinition(None, 4, 4, (1, 0, 0, 0, -1, 4))
+
+    result = gpd.GeoDataFrame.from_arrow(
+        iter_split_features_batches(points, grid).read_all()
+    )
+
+    assert result.geometry.iloc[0].equals(Point(0.5, 3.5))
+    assert result[["index_i", "index_j"]].values.tolist() == [[0, 0]]
+
+
 def test_streaming_split_reader_has_stable_empty_schema(lines_over_raster):
     table = pa.table(lines_over_raster.iloc[:0].to_arrow(geometry_encoding="WKB"))
     grid = rasterio.transform.Affine(1, 0, 0, 0, -1, 4)
