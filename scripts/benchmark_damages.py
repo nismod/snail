@@ -1,4 +1,4 @@
-"""Profile calculate_direct_damages using reproducible synthetic split data.
+"""Profile sample_direct_damages using reproducible synthetic split data.
 
 Run from a development environment with snail and psutil installed:
     python scripts/benchmark_damages.py
@@ -6,11 +6,13 @@ Run from a development environment with snail and psutil installed:
     python scripts/benchmark_damages.py --profile /tmp/damages.prof
     python scripts/benchmark_damages.py --ead-only --no-profile
     python scripts/benchmark_damages.py --no-profile --metrics /tmp/damages.json
+    python scripts/benchmark_damages.py --workers 1
 
 Data generation, imports and result checks are excluded from measurements.
 The first invocation measures wall time and RSS. A separate invocation reports
 cProfile cumulative time (including callees) and direct time (excluding callees),
-without the memory sampler. --no-profile skips this second invocation.
+without the memory sampler, on dask's synchronous scheduler so that cProfile
+sees every task. --no-profile skips this second invocation.
 An optional .prof file can be opened with pstats or other profile viewers.
 
 Process RSS is sampled every 10 ms during the measured call, including native
@@ -20,9 +22,11 @@ retention and is not a count of allocated bytes. Run each workload in a fresh
 process for comparisons. --metrics saves timings, sizes and RSS measurements as
 JSON. Memory sampling adds a small overhead even with --no-profile.
 
-The default call exercises multiple scenarios and weighted damage curves,
-variable split counts, per-asset unit costs, all uncertainty terms, asset/event
-quantiles, asset EAD, and per-scenario totals. It needs no geometry or raster data.
+The default call exercises a scenario dimension and weighted damage curves,
+variable split counts, per-asset unit costs (folded into quantity), all
+uncertainty terms, asset/event quantiles, asset EAD, and per-scenario totals,
+computed together on dask's threaded scheduler. Peak memory grows with
+--workers. It needs no geometry or raster data.
 """
 
 import argparse
@@ -37,18 +41,24 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+import dask
 import numpy
 import pandas
 import psutil
+import xarray
 
 from snail.damages import (
-    DirectDamageResult,
+    DamageModel,
     PiecewiseLinearDamageCurve,
-    calculate_direct_damages,
+    expected_annual_damage,
+    sample_direct_damages,
+    sum_by_asset,
+    summarise_samples,
 )
 
 RETURN_PERIODS = (20, 50, 100, 200, 500, 1500)
 QUANTILES = (0.05, 0.25, 0.5, 0.75, 0.95)
+COST_MEAN = 300_000.0
 MIB = 1024**2
 MEMORY_INTERVAL = 0.01
 
@@ -63,31 +73,36 @@ def positive_int(value: str) -> int:
 
 def make_workload(
     n_assets: int, n_scenarios: int, max_splits: int, seed: int
-) -> tuple[pandas.DataFrame, dict[str, PiecewiseLinearDamageCurve]]:
+) -> tuple[xarray.Dataset, DamageModel]:
     """Generate shared asset quantities and differing scenario/event depths."""
     rng = numpy.random.default_rng(seed)
     split_counts = rng.integers(1, max_splits + 1, size=n_assets)
     asset_ids = numpy.repeat(numpy.arange(n_assets), split_counts)
     quantities = rng.uniform(0.005, 0.2, size=len(asset_ids))
-    unit_costs = rng.lognormal(numpy.log(300_000), 0.3, size=n_assets)
+    # Per-asset unit costs, relative to the model's cost_mean
+    relative_costs = rng.lognormal(0.0, 0.3, size=n_assets)
     base_depth = rng.gamma(2.0, 0.6, size=len(asset_ids))
     base_depth[rng.random(len(asset_ids)) < 0.25] = 0.0
 
-    frames = []
-    for scenario_index in range(n_scenarios):
-        frame = pandas.DataFrame(
-            {
-                "asset_id": asset_ids,
-                "scenario": f"scenario_{scenario_index}",
-                "quantity": quantities,
-                "unit_cost": unit_costs[asset_ids],
-            }
-        )
-        for rp in RETURN_PERIODS:
-            event_factor = 0.4 + numpy.log(rp) / numpy.log(RETURN_PERIODS[-1])
-            scenario_factor = 1.0 + 0.15 * scenario_index
-            frame[f"rp{rp}"] = base_depth * event_factor * scenario_factor
-        frames.append(frame)
+    return_periods = numpy.array(RETURN_PERIODS, dtype=float)
+    event_factor = 0.4 + numpy.log(return_periods) / numpy.log(return_periods[-1])
+    scenario_factor = 1.0 + 0.15 * numpy.arange(n_scenarios)
+    intensity = (
+        base_depth[:, None, None]
+        * scenario_factor[None, :, None]
+        * event_factor[None, None, :]
+    )
+    exposure = xarray.Dataset(
+        {
+            "intensity": (("split", "scenario", "event"), intensity),
+            "quantity": ("split", quantities * relative_costs[asset_ids]),
+        },
+        coords={
+            "asset_id": ("split", asset_ids),
+            "scenario": [f"scenario_{i}" for i in range(n_scenarios)],
+            "return_period": ("event", return_periods),
+        },
+    )
 
     depths = [0.0, 0.1, 0.5, 1.0, 2.0, 4.0, 8.0]
     curves = {
@@ -100,60 +115,59 @@ def make_workload(
             "high": [0.0, 0.03, 0.15, 0.4, 0.7, 1.0, 1.0],
         }.items()
     }
-    return pandas.concat(frames, ignore_index=True), curves
+    model = DamageModel(
+        curves=curves,
+        curve_weights={"low": 0.2, "central": 0.5, "high": 0.3},
+        cost_mean=COST_MEAN,
+        cost_asset_cv=0.2,
+        cost_systemic_cv=0.25,
+        hazard_cv=0.15,
+        eta_sd=0.15,
+    )
+    return exposure, model
 
 
 def run(
-    splits: pandas.DataFrame,
-    curves: dict[str, PiecewiseLinearDamageCurve],
+    exposure: xarray.Dataset,
+    model: DamageModel,
     n_samples: int,
     seed: int,
     ead_only: bool,
-) -> DirectDamageResult:
-    """Run the measured invocation, including validation and summarisation."""
-    return calculate_direct_damages(
-        splits,
-        asset_id="asset_id",
-        scenario="scenario",
-        quantity="quantity",
-        intensity_columns={rp: f"rp{rp}" for rp in RETURN_PERIODS},
-        return_periods={rp: float(rp) for rp in RETURN_PERIODS},
-        curves=curves,
-        curve_weights={"low": 0.2, "central": 0.5, "high": 0.3},
-        cost_mean="unit_cost",
-        cost_asset_cv=0.2,
-        cost_systemic_cv=0.25,
-        hazard_cv={rp: 0.15 for rp in RETURN_PERIODS},
-        eta_sd=0.15,
-        n_samples=n_samples,
-        quantiles=None if ead_only else QUANTILES,
-        ead_quantiles=QUANTILES,
-        seed=seed,
-        aggregate_assets=True,
-    )
+) -> dict[str, xarray.DataArray]:
+    """Run the measured invocation: sampling, aggregation and summaries."""
+    cost = sample_direct_damages(exposure, model, n_samples=n_samples, seed=seed)
+    asset = sum_by_asset(cost.damage_cost)
+    total = asset.sum("asset_id", skipna=False)  # cheaper than summing splits
+    summaries = {
+        "asset_ead": expected_annual_damage(asset),
+        "total_ead": expected_annual_damage(total),
+    }
+    if not ead_only:
+        summaries |= {"asset_cost": asset, "total_cost": total}
+    lazy = {name: summarise_samples(x, QUANTILES) for name, x in summaries.items()}
+    return dict(zip(lazy, dask.compute(*lazy.values())))
 
 
 def check_result(
-    result: DirectDamageResult, n_assets: int, n_scenarios: int, ead_only: bool
+    result: dict[str, xarray.DataArray], n_assets: int, n_scenarios: int, ead_only: bool
 ) -> None:
     """Check that the workload produced complete, finite quantile summaries."""
-    expected_rows = {
-        "quantiles": None if ead_only else n_assets * n_scenarios * len(RETURN_PERIODS),
-        "ead_quantiles": n_assets * n_scenarios,
-        "total_quantiles": None if ead_only else n_scenarios * len(RETURN_PERIODS),
-        "total_ead_quantiles": n_scenarios,
+    n_events, n_q = len(RETURN_PERIODS), len(QUANTILES)
+    expected_shapes = {
+        "asset_ead": (n_assets, n_scenarios, n_q),
+        "total_ead": (n_scenarios, n_q),
     }
-    columns = [f"q_{round(q * 100):02d}" for q in QUANTILES]
-    for field, n_rows in expected_rows.items():
-        frame = getattr(result, field)
-        if n_rows is None:
-            assert frame is None, field
-            continue
-        assert frame is not None and len(frame) == n_rows, field
-        values = frame[columns].to_numpy()
-        assert numpy.isfinite(values).all() and (values >= 0).all(), field
-        assert (numpy.diff(values, axis=1) >= 0).all(), field
-    assert (result.total_ead_quantiles["n_assets"] == n_assets).all()
+    if not ead_only:
+        expected_shapes |= {
+            "asset_cost": (n_assets, n_scenarios, n_events, n_q),
+            "total_cost": (n_scenarios, n_events, n_q),
+        }
+    assert result.keys() == expected_shapes.keys()
+    for name, shape in expected_shapes.items():
+        values = result[name].values
+        assert values.shape == shape, (name, values.shape)
+        assert numpy.isfinite(values).all() and (values >= 0).all(), name
+        assert (numpy.diff(values, axis=-1) >= 0).all(), name
 
 
 @contextmanager
@@ -197,6 +211,9 @@ def main() -> None:
     parser.add_argument("--samples", type=positive_int, default=1000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
+        "--workers", type=positive_int, help="dask threads (default: one per core)"
+    )
+    parser.add_argument(
         "--ead-only", action="store_true", help="omit per-event quantile summaries"
     )
     parser.add_argument(
@@ -217,28 +234,29 @@ def main() -> None:
     if args.no_profile and args.profile is not None:
         parser.error("--profile cannot be combined with --no-profile")
 
-    splits, curves = make_workload(args.assets, args.scenarios, args.splits, args.seed)
+    exposure, model = make_workload(args.assets, args.scenarios, args.splits, args.seed)
     print(
         f"Python {platform.python_version()}, NumPy {numpy.__version__}, "
-        f"pandas {pandas.__version__}"
+        f"xarray {xarray.__version__}, dask {dask.__version__}"
     )
     print(
-        f"{args.assets:,} assets x {args.scenarios} scenarios = "
-        f"{args.assets * args.scenarios:,} groups; {len(splits):,} split rows; "
-        f"{len(RETURN_PERIODS)} events; {len(curves)} curves; {args.samples:,} samples"
+        f"{args.assets:,} assets x {args.scenarios} scenarios; "
+        f"{exposure.sizes['split']:,} splits; {len(RETURN_PERIODS)} events; "
+        f"{len(model.curves)} curves; {args.samples:,} samples"
     )
-    input_bytes = int(splits.memory_usage(deep=True).sum())
-    print(f"Input DataFrame: {input_bytes / MIB:.2f} MiB")
+    input_bytes = int(exposure.nbytes)
+    print(f"Input Dataset: {input_bytes / MIB:.2f} MiB")
     print(
         f"Summaries: {'EAD only' if args.ead_only else 'events and EAD'}; totals enabled"
     )
-    print("Timing calculate_direct_damages; setup excluded.", flush=True)
+    print("Timing sample_direct_damages and summaries; setup excluded.", flush=True)
 
     profiler = None if args.no_profile else cProfile.Profile()
+    measured = (exposure, model, args.samples, args.seed, args.ead_only)
     gc.collect()
-    with monitor_rss() as memory:
+    with monitor_rss() as memory, dask.config.set(num_workers=args.workers):
         started = time.perf_counter()
-        result = run(splits, curves, args.samples, args.seed, args.ead_only)
+        result = run(*measured)
         elapsed = time.perf_counter() - started
     print(f"Elapsed: {elapsed:.3f} s (RSS sampling enabled; no cProfile overhead)")
     print(
@@ -249,25 +267,16 @@ def main() -> None:
     )
 
     check_result(result, args.assets, args.scenarios, args.ead_only)
-    result_bytes = int(
-        sum(
-            frame.memory_usage(deep=True).sum()
-            for frame in (
-                result.quantiles,
-                result.ead_quantiles,
-                result.total_quantiles,
-                result.total_ead_quantiles,
-            )
-            if frame is not None
-        )
-    )
-    print(f"Result DataFrames: {result_bytes / MIB:.2f} MiB")
+    result_bytes = int(sum(x.nbytes for x in result.values()))
+    print(f"Result arrays: {result_bytes / MIB:.2f} MiB")
     print("Result checks passed. Total EAD summaries (first 10 scenarios):")
-    print(result.total_ead_quantiles.head(10).to_string(index=False))
+    total_ead = result["total_ead"].isel(scenario=slice(10))
+    print(total_ead.to_pandas().to_string())
     if profiler is not None:
         print("Profiling a separate invocation; RSS sampling is stopped.", flush=True)
         started = time.perf_counter()
-        profiler.runcall(run, splits, curves, args.samples, args.seed, args.ead_only)
+        with dask.config.set(scheduler="synchronous"):
+            profiler.runcall(run, *measured)
         profiled_elapsed = time.perf_counter() - started
         print(
             f"Profiled elapsed: {profiled_elapsed:.3f} s (includes cProfile overhead)"
@@ -280,8 +289,9 @@ def main() -> None:
             "samples": args.samples,
             "seed": args.seed,
             "events": len(RETURN_PERIODS),
-            "curves": len(curves),
-            "split_rows": len(splits),
+            "curves": len(model.curves),
+            "splits": exposure.sizes["split"],
+            "workers": args.workers,
             "ead_only": args.ead_only,
             "profiled": profiler is not None,
             "elapsed_seconds": elapsed,
