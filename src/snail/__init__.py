@@ -9,7 +9,14 @@ from importlib.metadata import PackageNotFoundError, version
 # from snail.network import Network
 from snail import damage_library
 from snail.damages import DirectDamageResult, calculate_direct_damages
-from snail.overlay import overlay_raster, overlay_rasters, split_features
+from snail.overlay import (
+    iter_overlay_raster_batches,
+    iter_overlay_rasters_batches,
+    iter_split_features_batches,
+    overlay_raster,
+    overlay_rasters,
+    split_features,
+)
 
 try:
     __version__ = version("nismod-snail")
@@ -23,6 +30,9 @@ __all__ = [
     "DirectDamageResult",
     "calculate_direct_damages",
     "damage_library",
+    "iter_overlay_raster_batches",
+    "iter_overlay_rasters_batches",
+    "iter_split_features_batches",
     "overlay_raster",
     "overlay_rasters",
     "split_features",

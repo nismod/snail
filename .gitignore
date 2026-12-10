@@ -21,6 +21,18 @@ data
 *.asc
 tests/integration/*.parquet
 tests/integration/tmp.geojson
+tests/integration/GHS_POP_E2030_GLOBE_R2023A_54009_100_V1_0.tif
+tests/integration/*.xml
+tests/integration/*.qgz
+tests/integration/features_no_path.csv
+tests/integration/large-scale-clim.2.gpkg
+tests/integration/large-scale-clim.3.gpkg
+tests/integration/large-scale-clim.gpkg
+tests/integration/large-scale-clim_RP10.gpkg
+tests/integration/large-scale.gpkg
+tests/integration/lines_range.gpkg
+tests/integration/rasters_key.csv
+
 
 # cpp
 *.out
@@ -38,5 +50,6 @@ docs/source/tutorials
 .DS_Store
 
 # WIP
+notes
 extension-rust
 tmp.*
