@@ -18,8 +18,8 @@ class TestOverlayRaster:
         # first line splits into two cells, second stays in one
         assert len(splits) == 3
         assert_array_equal(splits["two_band_band_1"].values, [0.0, 1.0, 22.0])
-        assert_array_equal(splits["index_i"].values, [0, 1, 2])
-        assert_array_equal(splits["index_j"].values, [0, 0, 2])
+        assert_array_equal(splits["cell_i_0"].values, [0, 1, 2])
+        assert_array_equal(splits["cell_j_0"].values, [0, 0, 2])
         assert splits.crs == lines_over_raster.crs
 
     def test_all_bands_by_default(self, two_band_raster, lines_over_raster):
@@ -70,7 +70,7 @@ class TestOverlayRaster:
         points = gpd.GeoDataFrame({"geometry": [Point(10.5, 10.5)]}, crs="EPSG:4326")
         splits = overlay_raster(points, two_band_raster, bands=[1])
         assert np.isnan(splits["two_band_band_1"].values[0])
-        assert_array_equal(splits["index_i"].values, [-1])
+        assert_array_equal(splits["cell_i_0"].values, [-1])
 
 
 class TestOverlayRasters:
@@ -79,8 +79,8 @@ class TestOverlayRasters:
         assert_array_equal(splits["two_band_band_1"].values, [0.0, 1.0, 22.0])
         assert_array_equal(splits["two_band_band_2"].values, [100.0, 101.0, 122.0])
         # cell indices per distinct grid
-        assert_array_equal(splits["i_0"].values, [0, 1, 2])
-        assert_array_equal(splits["j_0"].values, [0, 0, 2])
+        assert_array_equal(splits["cell_i_0"].values, [0, 1, 2])
+        assert_array_equal(splits["cell_j_0"].values, [0, 0, 2])
 
     def test_dataframe_with_keys_and_bands(self, two_band_raster, lines_over_raster):
         rasters = pd.DataFrame(
@@ -118,7 +118,7 @@ class TestOverlayRasters:
         splits = overlay_rasters(
             lines_over_raster, [str(two_band_raster), str(half_cell_raster)]
         )
-        assert "i_0" in splits.columns and "i_1" in splits.columns
+        assert "cell_i_0" in splits.columns and "cell_i_1" in splits.columns
         # line "a" (0.5,3.5)->(1.5,3.5) is split at x=1 on the coarse grid
         # and no further on the fine grid (its ends lie on fine cell edges)
         first = splits[splits["name"] == "a"]
@@ -144,8 +144,8 @@ class TestSplitFeatures:
         )
         splits = split_features(lines_over_raster, grid)
         assert len(splits) == 3
-        assert_array_equal(splits["index_i"].values, [0, 1, 2])
-        assert_array_equal(splits["index_j"].values, [0, 0, 2])
+        assert_array_equal(splits["cell_i_0"].values, [0, 1, 2])
+        assert_array_equal(splits["cell_j_0"].values, [0, 0, 2])
 
     def test_empty_features(self):
         grid = GridDefinition(
@@ -154,8 +154,8 @@ class TestSplitFeatures:
         empty = gpd.GeoDataFrame({"geometry": []}, crs="EPSG:4326")
         splits = split_features(empty, grid)
         assert len(splits) == 0
-        assert "index_i" in splits.columns
-        assert "index_j" in splits.columns
+        assert "cell_i_0" in splits.columns
+        assert "cell_j_0" in splits.columns
 
     def test_split_geometry_collection_layer(self, geometry_collection_features):
         grid = GridDefinition(crs=None, width=4, height=4, transform=(1, 0, 0, 0, 1, 0))

@@ -246,7 +246,7 @@ class TestSnailIntersections:
         assert len(mixed) == len(typed)
         for actual, expected in zip(mixed.geometry, typed.geometry):
             assert actual.equals_exact(expected, 1e-12)
-        assert_array_equal(mixed["split"].values, typed["split"].values)
+        assert_array_equal(mixed["split_id"].values, typed["split_id"].values)
         assert_array_equal(mixed["col1"].values, typed["col1"].values)
 
     def test_split_geometries_carries_attributes_across_types(self, grid):
@@ -270,7 +270,7 @@ class TestSnailIntersections:
         assert counts["line"] == 4
         assert counts["area"] == 9
         for name, group in splits.groupby("name"):
-            assert sorted(group["split"]) == list(range(len(group))), name
+            assert sorted(group["split_id"]) == list(range(len(group))), name
         assert list(splits[splits.name == "area"].geometry.geom_type) == (
             ["Polygon"] * 9
         )

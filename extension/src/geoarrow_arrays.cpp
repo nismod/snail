@@ -491,6 +491,17 @@ BatchData &BatchData::operator=(BatchData &&) noexcept = default;
 /// out of line, so that the header need only forward-declare WkbWriter
 BatchData::~BatchData() = default;
 
+void BatchData::recordPieces(int64_t parent, const std::vector<operations::Cell> &cells, std::size_t from,
+                             const grid::Grid &grid) {
+  for (std::size_t k = from; k < cells.size(); k++) {
+    parents.push_back(parent);
+    split_ids.push_back(static_cast<int64_t>(k - from));
+    const bool inside = operations::inGrid(cells[k], grid);
+    cell_i.push_back(inside ? cells[k].i : -1);
+    cell_j.push_back(inside ? cells[k].j : -1);
+  }
+}
+
 std::size_t BatchData::coordinateCount() const {
   switch (type) {
   case GeometryType::mixed:
@@ -525,8 +536,13 @@ static void clearNullable(ArrowSchema *schema) {
   }
 }
 
+/// The integer columns beside the geometry, in order
+static const char *const PIECE_COLUMNS[] = {"parent", "split_id", "cell_i", "cell_j"};
+static constexpr int64_t PIECE_COLUMN_COUNT = 4;
+
 /// Build the schema of the split stream: record batches of a GeoArrow
-/// geometry column and the index of the geometry each piece came from.
+/// geometry column, and for each piece the index of the geometry it came
+/// from, its number among that geometry's pieces, and its grid cell.
 ///
 /// Arrow describes a type by a format string, and nests them by children:
 ///
@@ -536,12 +552,15 @@ static void clearNullable(ArrowSchema *schema) {
 ///      |       |- vertices                              "+w:2"  2 per item
 ///      |           |- xy                                  "g"   double
 ///      |- parent                                          "l"   int64
+///      |- split_id                                        "l"   int64
+///      |- cell_i                                          "l"   int64
+///      |- cell_j                                          "l"   int64
 ///
 /// Everything from "geometry" down is geoarrow-c's to describe - the nesting,
 /// the child names, the coordinate layout, and the extension metadata a
 /// GeoArrow reader looks for. WKB comes out of the same call as a binary
 /// column carrying the same kind of metadata, so all three encodings are one
-/// line apart. nanoarrow puts the field beside the parent index in a struct.
+/// line apart. nanoarrow puts the field beside the integer columns in a struct.
 void exportSchema(GeometryType type, const ArrowSchema *source, ArrowSchema *out) {
   nanoarrow::UniqueSchema geometry;
   if (GeoArrowSchemaInitExtension(geometry.get(), writtenAs(type)) != GEOARROW_OK) {
@@ -559,17 +578,19 @@ void exportSchema(GeometryType type, const ArrowSchema *source, ArrowSchema *out
 
   nanoarrow::UniqueSchema schema;
   ArrowSchemaInit(schema.get());
-  NANOARROW_THROW_NOT_OK(ArrowSchemaSetTypeStruct(schema.get(), 2));
+  NANOARROW_THROW_NOT_OK(ArrowSchemaSetTypeStruct(schema.get(), 1 + PIECE_COLUMN_COUNT));
   // SetTypeStruct leaves each child initialised but untyped, so the one
   // geoarrow-c filled in replaces it rather than being written over
   ArrowSchemaRelease(schema->children[0]);
   geometry.move(schema->children[0]);
 
-  NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(schema->children[1], NANOARROW_TYPE_INT64));
-  NANOARROW_THROW_NOT_OK(ArrowSchemaSetName(schema->children[1], "parent"));
+  for (int64_t c = 0; c < PIECE_COLUMN_COUNT; c++) {
+    NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(schema->children[1 + c], NANOARROW_TYPE_INT64));
+    NANOARROW_THROW_NOT_OK(ArrowSchemaSetName(schema->children[1 + c], PIECE_COLUMNS[c]));
+  }
 
   // A split never produces a null - not a null piece, ring, vertex or
-  // parent index - so say so. Both libraries mark the outermost field
+  // integer - so say so. Both libraries mark the outermost field
   // nullable by default; GeoArrow asks that a geometry's inner arrays
   // contain no nulls, and declaring it lets a reader skip looking for
   // validity bitmaps.
@@ -650,8 +671,8 @@ void exportArray(BatchData data, ArrowArray *out) {
     exportGeometryColumn(data, geometry.get());
   }
 
-  // the two columns are filled independently - the pieces by the split, the
-  // parent indices beside them - so this is where a disagreement would show
+  // the columns are filled independently - the pieces by the split, the
+  // integers beside them - so this is where a disagreement would show
   const int64_t pieces = data.size();
   if (geometry->length != pieces) {
     throw std::runtime_error("Wrote " + std::to_string(geometry->length) + " pieces but recorded " +
@@ -660,13 +681,16 @@ void exportArray(BatchData data, ArrowArray *out) {
 
   nanoarrow::UniqueArray array;
   NANOARROW_THROW_NOT_OK(ArrowArrayInitFromType(array.get(), NANOARROW_TYPE_STRUCT));
-  NANOARROW_THROW_NOT_OK(ArrowArrayAllocateChildren(array.get(), 2));
+  NANOARROW_THROW_NOT_OK(ArrowArrayAllocateChildren(array.get(), 1 + PIECE_COLUMN_COUNT));
   geometry.move(array->children[0]);
 
-  ArrowArray *parent = array->children[1];
-  NANOARROW_THROW_NOT_OK(ArrowArrayInitFromType(parent, NANOARROW_TYPE_INT64));
-  parent->length = pieces;
-  adoptBuffer(parent, 1, std::move(data.parents));
+  std::vector<int64_t> *columns[] = {&data.parents, &data.split_ids, &data.cell_i, &data.cell_j};
+  for (int64_t c = 0; c < PIECE_COLUMN_COUNT; c++) {
+    ArrowArray *column = array->children[1 + c];
+    NANOARROW_THROW_NOT_OK(ArrowArrayInitFromType(column, NANOARROW_TYPE_INT64));
+    column->length = pieces;
+    adoptBuffer(column, 1, std::move(*columns[c]));
+  }
 
   array->length = pieces;
   // MINIMAL checks every buffer against the length we just set; it stops
@@ -684,9 +708,8 @@ static void splitLineStringBatch(NativeReader &reader, int64_t first, int64_t co
   for (int64_t l = first; l < first + count; l++) {
     const std::size_t before = out.lines.size();
     operations::splitLineStringGrid(reader.vertices(l), grid, bounded, out.lines);
-    // one parent per piece this line produced; a line that fell apart into
-    // nothing produces none
-    out.parents.insert(out.parents.end(), out.lines.size() - before, parent_base + l);
+    // a line that fell apart into nothing records nothing
+    out.recordPieces(parent_base + l, out.lines.cells, before, grid);
   }
 }
 
@@ -699,7 +722,7 @@ static void splitPolygonBatch(NativeReader &reader, int64_t first, int64_t count
     reader.rings(p, rings, scratch);
     const std::size_t before = out.polygons.size();
     operations::splitPolygonGridPieces(rings, grid, out.polygons);
-    out.parents.insert(out.parents.end(), out.polygons.size() - before, parent_base + p);
+    out.recordPieces(parent_base + p, out.polygons.cells, before, grid);
   }
 }
 
@@ -741,9 +764,9 @@ public:
   /// Which row of the source is being read, for error messages
   void startRow(int64_t index) { row = index; }
 
-  /// How many pieces this splitter has produced
-  std::size_t pieces() const {
-    return expected == GeometryType::polygon ? out.polygons.size() : out.lines.size();
+  /// The cell of every piece this splitter has produced
+  const std::vector<operations::Cell> &cells() const {
+    return expected == GeometryType::polygon ? out.polygons.cells : out.lines.cells;
   }
 
 private:
@@ -841,7 +864,7 @@ void splitWkbBatch(WkbReader &reader, int64_t first, int64_t count, GeometryType
   WkbSplitter splitter(type, grid, bounded, out);
   GeoArrowVisitor visitor = splitter.visitor();
   for (int64_t i = first; i < first + count; i++) {
-    const std::size_t before = splitter.pieces();
+    const std::size_t before = splitter.cells().size();
     splitter.startRow(i);
     try {
       reader.visit(i, &visitor);
@@ -853,7 +876,7 @@ void splitWkbBatch(WkbReader &reader, int64_t first, int64_t count, GeometryType
       }
       throw;
     }
-    out.parents.insert(out.parents.end(), splitter.pieces() - before, parent_base + i);
+    out.recordPieces(parent_base + i, splitter.cells(), before, grid);
   }
 }
 
@@ -891,8 +914,8 @@ public:
 
   void startRow(int64_t index) { row = index; }
 
-  /// How many pieces have been written
-  std::size_t pieces() const { return written; }
+  /// The cell of every piece written
+  const std::vector<operations::Cell> &cells() const { return written; }
 
   /// set when a callback refused a geometry, so the caller can raise it
   std::string problem;
@@ -954,15 +977,16 @@ private:
 
     try {
       if (!frame.had_children && count == 0) {
-        // an empty geometry goes back as itself, whatever it was
+        // an empty geometry goes back as itself, whatever it was, and lies
+        // in no cell
         writer.writeEmpty(frame.type);
-        written++;
+        written.push_back(NO_CELL);
       } else {
         switch (frame.type) {
         case GEOARROW_GEOMETRY_TYPE_POINT:
           if (count > 0) {
             writer.writePoint(from[0]);
-            written++;
+            written.push_back(operations::pointCell(from[0], grid));
           }
           break;
         case GEOARROW_GEOMETRY_TYPE_LINESTRING:
@@ -988,16 +1012,15 @@ private:
   }
 
   void splitLine(const geo::Coord *from, std::size_t count) {
-    pieces_scratch.offsets.assign(1, 0);
-    pieces_scratch.coordinates.clear();
+    pieces_scratch.clear();
     operations::splitLineStringGrid({from, count}, grid, bounded, pieces_scratch);
     for (std::size_t p = 0; p + 1 < pieces_scratch.offsets.size(); p++) {
       const int32_t begin = pieces_scratch.offsets[p];
       const int32_t end = pieces_scratch.offsets[p + 1];
       writer.writeLineString(pieces_scratch.coordinates.data() + begin,
                              static_cast<std::size_t>(end - begin));
-      written++;
     }
+    written.insert(written.end(), pieces_scratch.cells.begin(), pieces_scratch.cells.end());
   }
 
   void splitPolygon(const Frame &frame) {
@@ -1008,25 +1031,27 @@ private:
           r + 2 < ring_offsets.size() ? ring_offsets[r + 2] : static_cast<int32_t>(coordinates.size());
       rings.push_back({coordinates.data() + begin, static_cast<std::size_t>(end - begin)});
     }
-    polygon_scratch.coordinates.clear();
-    polygon_scratch.ring_offsets.assign(1, 0);
-    polygon_scratch.polygon_offsets.assign(1, 0);
+    polygon_scratch.clear();
     operations::splitPolygonGridPieces(rings, grid, polygon_scratch);
     for (std::size_t q = 0; q + 1 < polygon_scratch.polygon_offsets.size(); q++) {
       const int32_t first = polygon_scratch.polygon_offsets[q];
       const int32_t last = polygon_scratch.polygon_offsets[q + 1];
       writer.writePolygon(polygon_scratch.coordinates.data(), polygon_scratch.ring_offsets.data() + first,
                           static_cast<std::size_t>(last - first));
-      written++;
     }
+    written.insert(written.end(), polygon_scratch.cells.begin(), polygon_scratch.cells.end());
   }
 
   const grid::Grid &grid;
   const bool bounded;
   WkbWriter &writer;
 
+  /// an empty geometry's cell, outside every grid
+  static constexpr operations::Cell NO_CELL{-1, -1};
+
   int64_t row = 0;
-  std::size_t written = 0;
+  /// the cell of each piece written, in order
+  std::vector<operations::Cell> written;
   std::vector<Frame> open;
   /// every coordinate of the geometry being read, rings and members end to
   /// end; a frame owns the tail it added and drops it when it closes
@@ -1046,7 +1071,7 @@ void splitMixedBatch(WkbReader &reader, int64_t first, int64_t count, const grid
   MixedSplitter splitter(grid, bounded, *out.wkb);
   GeoArrowVisitor visitor = splitter.visitor();
   for (int64_t i = first; i < first + count; i++) {
-    const std::size_t before = splitter.pieces();
+    const std::size_t before = splitter.cells().size();
     splitter.startRow(i);
     try {
       reader.visit(i, &visitor);
@@ -1056,7 +1081,7 @@ void splitMixedBatch(WkbReader &reader, int64_t first, int64_t count, const grid
       }
       throw;
     }
-    out.parents.insert(out.parents.end(), splitter.pieces() - before, parent_base + i);
+    out.recordPieces(parent_base + i, splitter.cells(), before, grid);
   }
 }
 

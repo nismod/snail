@@ -82,7 +82,7 @@ def test_point_splitter_output_without_geoarrow_metadata():
     )
 
     assert result.geometry.iloc[0].equals(Point(0.5, 3.5))
-    assert result[["index_i", "index_j"]].values.tolist() == [[0, 0]]
+    assert result[["cell_i_0", "cell_j_0"]].values.tolist() == [[0, 0]]
 
 
 def test_streaming_split_reader_has_stable_empty_schema(lines_over_raster):
@@ -95,7 +95,7 @@ def test_streaming_split_reader_has_stable_empty_schema(lines_over_raster):
         GridDefinition("EPSG:4326", 4, 4, tuple(grid)[:6]),
     )
 
-    assert reader.schema.names[-3:] == ["split", "index_i", "index_j"]
+    assert reader.schema.names[-3:] == ["split_id", "cell_i_0", "cell_j_0"]
     assert reader.read_all().num_rows == 0
 
 

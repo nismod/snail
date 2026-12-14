@@ -182,6 +182,9 @@ struct CellIndex {
     return column == other.column && row == other.row;
   }
   bool operator!=(const CellIndex &other) const { return !(*this == other); }
+
+  /// As the public Cell a piece is recorded in
+  Cell cell() const { return Cell{column, row}; }
 };
 
 /// A piece of a polygon ring lying within a single grid cell, as a span of
@@ -425,6 +428,7 @@ void appendCellBoxRun(long from, long to, long row, PolygonPieces &pieces) {
     pieces.ring_offsets.push_back(base +
                                   static_cast<std::size_t>(k - from + 1) * 5);
     pieces.polygon_offsets.push_back(pieces.ring_offsets.size() - 1);
+    pieces.cells.push_back(Cell{k, row});
   }
 }
 
@@ -872,7 +876,7 @@ void assembleCell(const CellIndex index, Piece *first, Piece *last,
                                  work.arena.begin() + ring.end);
       results.endRing();
     }
-    results.endPolygon();
+    results.endPolygon(index.cell());
   }
 
   // A hole with no region around it means the rest of the cell is covered
@@ -886,7 +890,7 @@ void assembleCell(const CellIndex index, Piece *first, Piece *last,
                                work.arena.begin() + ring.begin,
                                work.arena.begin() + ring.end);
     results.endRing();
-    results.endPolygon();
+    results.endPolygon(index.cell());
   }
 }
 
@@ -1101,6 +1105,7 @@ void splitPolygonGridPieces(const std::vector<CoordSpan> &rings_in,
   reserveAtLeast(results.ring_offsets, results.ring_offsets.size() + interior);
   reserveAtLeast(results.polygon_offsets,
                  results.polygon_offsets.size() + interior);
+  reserveAtLeast(results.cells, results.cells.size() + interior);
 
   for (std::size_t start = 0; start < boundary.size();) {
     const long row = boundary[start].cell.row;
@@ -1165,6 +1170,16 @@ splitPolygonGrid(const std::vector<linestr> &rings_in, const grid::Grid &grid) {
     polygons.push_back(std::move(polygon));
   }
   return polygons;
+}
+
+Cell pointCell(const geometry::Coord &point, const grid::Grid &grid) {
+  // snapped as the splitters snap vertices, so that a point the transform
+  // leaves a hair off a grid line is on it, as a line's vertex would be
+  Coord g = grid.world_to_grid * point;
+  if (!std::isfinite(g.x) || !std::isfinite(g.y)) {
+    return Cell{-1, -1};
+  }
+  return Cell{static_cast<int64_t>(std::floor(snapped(g.x))), static_cast<int64_t>(std::floor(snapped(g.y)))};
 }
 
 /// The cell a segment lies in. Its endpoints may sit on cell borders, so
@@ -1247,27 +1262,32 @@ void splitLineStringGrid(CoordSpan coordinates, const grid::Grid &grid,
 
   // Run of consecutive spans sharing a cell becomes one piece. Taking the
   // cell span by span, rather than breaking at every node, keeps a vertex
-  // which only touches a grid line from cutting the line in two.
-  auto emit = [&](std::size_t from, std::size_t to) {
+  // which only touches a grid line from cutting the line in two. A piece is
+  // recorded in the cell of its first span: every span of it shares that
+  // cell, except in a bounded split's stretch outside the grid, which runs
+  // through several cells that are all outside it.
+  auto emit = [&](std::size_t from, std::size_t to, CellIndex cell) {
     for (std::size_t k = from; k <= to; k++) {
       pieces.coordinates.push_back(node_source[k] < computed
                                        ? coordinates[node_source[k]]
                                        : grid.grid_to_world * nodes[k]);
     }
-    pieces.endPiece();
+    pieces.endPiece(cell.cell());
   };
 
   std::size_t start = 0;
-  CellIndex current = segmentCell(nodes[0], nodes[1]);
+  CellIndex first = segmentCell(nodes[0], nodes[1]);
+  CellIndex current = first;
   for (std::size_t k = 1; k + 1 < nodes.size(); k++) {
     CellIndex cell = segmentCell(nodes[k], nodes[k + 1]);
     if (cell != current && (!bounded || withinGrid(nodes[k]))) {
-      emit(start, k);
+      emit(start, k, first);
       start = k;
+      first = cell;
     }
     current = cell;
   }
-  emit(start, nodes.size() - 1);
+  emit(start, nodes.size() - 1, first);
 }
 
 } // namespace snail::operations

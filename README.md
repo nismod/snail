@@ -57,10 +57,11 @@ grid and attribute the raster cell values to each split feature:
 >>> splits.to_file("split_lines_with_raster_values.gpkg")
 ```
 
-The result contains one row per split feature (each feature is split wherever
-it crosses a raster cell boundary), with the input feature attributes, cell
-indices in columns `index_i` and `index_j`, and one column of raster values
-per band. Values from a single-band raster are attributed under the raster
+The result contains one row per piece of a feature (each feature is split
+wherever it crosses a raster cell boundary), with the input feature
+attributes, a `split_id` numbering each feature's pieces from zero, the
+piece's cell in columns `cell_i_0` and `cell_j_0` (-1 outside the raster), and
+one column of raster values per band. Values from a single-band raster are attributed under the raster
 filename stem (e.g. `gridded_data`) or the name given as `column`; values from
 a multi-band raster are attributed under `"{column}_band_{n}"` for each band
 `n`, or select bands with `bands`:
@@ -70,7 +71,7 @@ a multi-band raster are attributed under `"{column}_band_{n}"` for each band
 ...     features, "gridded_data.tif", bands=[1, 2], column="depth"
 ... )
 >>> splits.columns
-Index([..., 'index_i', 'index_j', 'depth_band_1', 'depth_band_2'], dtype='object')
+Index([..., 'split_id', 'cell_i_0', 'cell_j_0', 'depth_band_1', 'depth_band_2'], dtype='object')
 ```
 
 If the features and raster are in different coordinate reference systems, the

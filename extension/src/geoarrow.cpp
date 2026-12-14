@@ -513,8 +513,11 @@ void register_module(py::module_ &m) {
                           "A stream of split geometries, readable through the Arrow PyCapsule "
                           "stream interface, e.g. by pyarrow.RecordBatchReader or "
                           "geopandas.GeoDataFrame.from_arrow. Each record batch holds a "
-                          "GeoArrow 'geometry' column of the pieces and a 'parent' column "
-                          "giving the index of the geometry each piece was split from.")
+                          "GeoArrow 'geometry' column of the pieces, then int64 columns: "
+                          "'parent', the index of the geometry each piece was split from; "
+                          "'split_id', the piece's number among that geometry's pieces, "
+                          "from zero; and 'cell_i' and 'cell_j', the column and row of the "
+                          "grid cell the piece lies in, or -1 for both outside the grid.")
       .def_property_readonly("geometry_type", &SplitStream::geometryType,
                              "The GeoArrow extension name of the pieces, "
                              "e.g. 'geoarrow.linestring'")

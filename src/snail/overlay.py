@@ -7,7 +7,6 @@ implicitly reproject features to the raster CRS (and back) if they differ.
 """
 
 import logging
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from os import PathLike
 
@@ -15,12 +14,9 @@ import geopandas
 import numpy
 import pandas
 import pyarrow
-import pyarrow.compute
-import pyproj
 
 from snail.intersection import (
     GridDefinition,
-    apply_indices,
     get_raster_values_for_splits,
     prepare_linestrings,
     prepare_points,
@@ -28,12 +24,9 @@ from snail.intersection import (
     read_raster_values_for_splits,
     split_features_for_rasters,
     split_geometries,
-    split_geometries_core,
     split_linestrings,
-    split_linestrings_core,
     split_points,
     split_polygons,
-    split_polygons_core,
 )
 from snail.io import (
     _is_rasterio_dataset,
@@ -51,194 +44,16 @@ from snail.sampling import (
 )
 from snail.sampling import normalise_rasters as _normalise_rasters
 from snail.sampling import raster_key as _raster_key
+from snail.splitting import (
+    INDEX_PREFIX,
+    STREAM_BATCH_SIZE,
+    index_columns,
+    split_stream,
+)
+from snail.splitting import arrow_reader as _arrow_reader
 
 # Module-level logger
 logger = logging.getLogger(__name__)
-
-STREAM_BATCH_SIZE = 65_536
-
-
-def _arrow_reader(features, batch_size=STREAM_BATCH_SIZE):
-    """Normalise an Arrow object or GeoDataFrame to a RecordBatchReader."""
-    if isinstance(features, geopandas.GeoDataFrame):
-        table = pyarrow.table(features.to_arrow(geometry_encoding="WKB"))
-        return pyarrow.RecordBatchReader.from_batches(
-            table.schema,
-            table.to_batches(max_chunksize=batch_size),
-        )
-    if isinstance(features, pyarrow.RecordBatchReader):
-        return features
-    if isinstance(features, pyarrow.RecordBatch):
-        return pyarrow.RecordBatchReader.from_batches(features.schema, [features])
-    if isinstance(features, pyarrow.Table):
-        return pyarrow.RecordBatchReader.from_batches(
-            features.schema, features.to_batches(max_chunksize=batch_size)
-        )
-    return pyarrow.RecordBatchReader.from_stream(features)
-
-
-def _extension(field):
-    """Extension name and serialized metadata, from a registered type or field metadata"""
-    if isinstance(field.type, pyarrow.ExtensionType):
-        return (
-            field.type.extension_name.encode(),
-            field.type.__arrow_ext_serialize__(),
-        )
-    metadata = field.metadata or {}
-    return (
-        metadata.get(b"ARROW:extension:name", b""),
-        metadata.get(b"ARROW:extension:metadata"),
-    )
-
-
-def _geometry_field(schema):
-    fields = []
-    for field in schema:
-        extension, _ = _extension(field)
-        if extension.startswith((b"geoarrow.", b"ogc.")):
-            fields.append(field)
-    if len(fields) != 1:
-        raise ValueError("Expected exactly one GeoArrow geometry column")
-    return fields[0]
-
-
-def _wkb_field(field):
-    _, extension_metadata = _extension(field)
-    metadata = {b"ARROW:extension:name": b"geoarrow.wkb"}
-    if extension_metadata is not None:
-        metadata[b"ARROW:extension:metadata"] = extension_metadata
-    return pyarrow.field(
-        field.name, pyarrow.binary(), nullable=False, metadata=metadata
-    )
-
-
-def _split_schema(schema, index_i, index_j):
-    geometry = _geometry_field(schema)
-    replaced = {"split", index_i, index_j}
-    fields = []
-    for field in schema:
-        if field.name in replaced:
-            continue
-        fields.append(_wkb_field(field) if field.name == geometry.name else field)
-    fields.extend(
-        [
-            pyarrow.field("split", pyarrow.int64(), nullable=False),
-            pyarrow.field(index_i, pyarrow.int64(), nullable=False),
-            pyarrow.field(index_j, pyarrow.int64(), nullable=False),
-        ]
-    )
-    return pyarrow.schema(fields, metadata=schema.metadata)
-
-
-def _split_arrow_stage(
-    source,
-    grid,
-    index_i="index_i",
-    index_j="index_j",
-    split_batch_size=STREAM_BATCH_SIZE,
-):
-    """Split one Arrow stream on one grid without collecting its batches."""
-    if split_batch_size <= 0:
-        raise ValueError("split_batch_size must be positive")
-    source = _arrow_reader(source)
-    source_geometry = _geometry_field(source.schema)
-    output_schema = _split_schema(source.schema, index_i, index_j)
-
-    def batches():
-        for source_batch in source:
-            if source_batch.num_rows == 0:
-                continue
-            valid_geometry = pyarrow.compute.invert(
-                pyarrow.compute.is_null(
-                    source_batch.column(source_geometry.name), nan_is_null=False
-                )
-            )
-            source_batch = source_batch.filter(valid_geometry)
-            if source_batch.num_rows == 0:
-                continue
-            source_frame = geopandas.GeoDataFrame.from_arrow(source_batch)
-            source_crs = source_frame.crs
-            grid_frame = source_frame
-            if source_crs is not None and grid.crs is not None:
-                if not _crs_equal(source_crs, grid.crs):
-                    grid_frame = source_frame.to_crs(grid.crs)
-            elif source_crs is None and grid.crs is not None:
-                grid_frame = source_frame.set_crs(grid.crs)
-
-            geometry_types = set(grid_frame.geometry.geom_type.dropna())
-            if geometry_types == {"LineString"}:
-                encoding = "geoarrow"
-                split_core = split_linestrings_core
-            elif geometry_types == {"Polygon"}:
-                encoding = "geoarrow"
-                split_core = split_polygons_core
-            else:
-                encoding = "WKB"
-                split_core = split_geometries_core
-            arrow_kwargs = {"geometry_encoding": encoding}
-            if encoding == "geoarrow":
-                arrow_kwargs["interleaved"] = True
-            geometry_table = pyarrow.table(
-                grid_frame[[grid_frame.geometry.name]].to_arrow(**arrow_kwargs)
-            )
-            stream = split_core(
-                geometry_table,
-                nrows=grid.height,
-                ncols=grid.width,
-                transform=grid.transform,
-                max_output_rows=split_batch_size,
-            )
-            piece_reader = pyarrow.RecordBatchReader.from_stream(stream)
-            piece_numbers = defaultdict(int)
-            for pieces in piece_reader:
-                parents = pieces.column("parent")
-                parent_values = parents.to_numpy(zero_copy_only=False)
-                piece_frame = geopandas.GeoDataFrame.from_arrow(
-                    pyarrow.Table.from_arrays(
-                        [pieces.column("geometry")],
-                        schema=pyarrow.schema([pieces.schema.field("geometry")]),
-                    )
-                )
-                indexed = apply_indices(piece_frame, grid, index_i, index_j)
-                if source_crs is not None and grid.crs is not None:
-                    if not _crs_equal(source_crs, grid.crs):
-                        indexed = indexed.to_crs(source_crs)
-                elif source_crs is not None and indexed.crs is None:
-                    indexed = indexed.set_crs(source_crs)
-
-                ordinals = numpy.empty(len(parent_values), dtype=numpy.int64)
-                for offset, parent in enumerate(parent_values):
-                    ordinals[offset] = piece_numbers[int(parent)]
-                    piece_numbers[int(parent)] += 1
-
-                arrays = []
-                for field in output_schema:
-                    if field.name == source_geometry.name:
-                        geometry = (
-                            pyarrow.table(
-                                indexed[[indexed.geometry.name]].to_arrow(
-                                    geometry_encoding="WKB"
-                                )
-                            )
-                            .column(indexed.geometry.name)
-                            .combine_chunks()
-                        )
-                        arrays.append(geometry)
-                    elif field.name == "split":
-                        arrays.append(pyarrow.array(ordinals, type=field.type))
-                    elif field.name in (index_i, index_j):
-                        arrays.append(
-                            pyarrow.array(indexed[field.name], type=field.type)
-                        )
-                    else:
-                        arrays.append(
-                            pyarrow.compute.take(
-                                source_batch.column(field.name), parents
-                            )
-                        )
-                yield pyarrow.RecordBatch.from_arrays(arrays, schema=output_schema)
-
-    return pyarrow.RecordBatchReader.from_batches(output_schema, batches())
 
 
 def _sample_arrow_stage(
@@ -326,9 +141,15 @@ def iter_split_features_batches(
     grid: GridDefinition,
     *,
     split_batch_size: int = STREAM_BATCH_SIZE,
+    index_prefix: str = INDEX_PREFIX,
 ) -> pyarrow.RecordBatchReader:
-    """Lazily split an Arrow feature stream and return Arrow result batches."""
-    return _split_arrow_stage(features, grid, split_batch_size=split_batch_size)
+    """Lazily split an Arrow feature stream and return Arrow result batches.
+
+    See :func:`split_features` for the columns added.
+    """
+    return split_stream(
+        features, [grid], index_prefix=index_prefix, split_batch_size=split_batch_size
+    )
 
 
 def iter_overlay_raster_batches(
@@ -341,6 +162,7 @@ def iter_overlay_raster_batches(
     split_batch_size: int = STREAM_BATCH_SIZE,
     threads: int | None = None,
     nodata: str = "null",
+    index_prefix: str = INDEX_PREFIX,
 ) -> pyarrow.RecordBatchReader:
     """Lazily split Arrow feature batches and attribute one raster.
 
@@ -361,11 +183,14 @@ def iter_overlay_raster_batches(
         max_raster_memory_mb=max_raster_memory_mb,
         nodata=nodata,
     )
-    splits = _split_arrow_stage(
-        features, sampler.grid, split_batch_size=split_batch_size
+    splits = split_stream(
+        features,
+        [sampler.grid],
+        index_prefix=index_prefix,
+        split_batch_size=split_batch_size,
     )
     return _sample_arrow_stage(
-        splits, {("index_i", "index_j"): sampler}, threads=threads
+        splits, {index_columns(index_prefix, 0): sampler}, threads=threads
     )
 
 
@@ -377,6 +202,7 @@ def iter_overlay_rasters_batches(
     split_batch_size: int = STREAM_BATCH_SIZE,
     threads: int | None = None,
     nodata: str = "null",
+    index_prefix: str = INDEX_PREFIX,
 ) -> pyarrow.RecordBatchReader:
     """Lazily split Arrow batches over all grids and attribute all rasters.
 
@@ -393,18 +219,22 @@ def iter_overlay_rasters_batches(
     for source in describe_rasters(rasters):
         by_grid.setdefault(source.grid, _Described()).append(source)
 
-    result = _arrow_reader(features)
-    samplers = {}
-    for grid_id, (grid, sources) in enumerate(by_grid.items()):
-        index_columns = (f"i_{grid_id}", f"j_{grid_id}")
-        result = _split_arrow_stage(result, grid, *index_columns, split_batch_size)
-        samplers[index_columns] = RasterSampler(
+    samplers = {
+        index_columns(index_prefix, grid_number): RasterSampler(
             sources,
             threads=threads,
             max_raster_memory_mb=max_raster_memory_mb,
             nodata=nodata,
         )
-    return _sample_arrow_stage(result, samplers, threads=threads)
+        for grid_number, sources in enumerate(by_grid.values())
+    }
+    splits = split_stream(
+        features,
+        by_grid.keys(),
+        index_prefix=index_prefix,
+        split_batch_size=split_batch_size,
+    )
+    return _sample_arrow_stage(splits, samplers, threads=threads)
 
 
 def overlay_raster(
@@ -415,6 +245,7 @@ def overlay_raster(
     max_raster_memory_mb: float = 256,
     threads: int | None = None,
     nodata: str = "null",
+    index_prefix: str = INDEX_PREFIX,
 ) -> geopandas.GeoDataFrame:
     """Split features along a raster grid and attribute cell values
 
@@ -443,15 +274,19 @@ def overlay_raster(
     nodata : {"null", "keep"}
         Whether cells holding a band's nodata value are attributed as null
         (NaN in a GeoDataFrame), the default, or as the value read.
+    index_prefix : str
+        Prefix of the cell index columns (default: "cell_")
 
     Returns
     -------
     geopandas.GeoDataFrame
-        Split features in the CRS of the input features, with grid cell
-        indices in columns "index_i" and "index_j" and one column of raster
-        values per band. Features that fall outside the raster are attributed
-        NaN. If the features and raster CRS differ, features are reprojected
-        to the raster CRS for splitting and lookup, then reprojected back.
+        Split features in the CRS of the input features. Each piece has a
+        "split_id" column numbering its feature's pieces from zero, its grid
+        cell in columns "cell_i_0" and "cell_j_0" (-1 outside the raster), and
+        one column of raster values per band. Pieces outside the raster are
+        attributed NaN. If the features and raster CRS differ, features are
+        reprojected to the raster CRS for splitting and lookup, and the pieces
+        reprojected back.
     """
     if isinstance(raster, (str, PathLike)) or _is_rasterio_dataset(raster):
         return geopandas.GeoDataFrame.from_arrow(
@@ -463,6 +298,7 @@ def overlay_raster(
                 max_raster_memory_mb=max_raster_memory_mb,
                 threads=threads,
                 nodata=nodata,
+                index_prefix=index_prefix,
             ).read_all()
         )
 
@@ -472,10 +308,12 @@ def overlay_raster(
     if column is None:
         column = _raster_key(raster)
 
-    splits = split_features(features, grid)
+    splits = split_features(features, grid, index_prefix=index_prefix)
     values = {
         band_number: get_raster_values_for_splits(
-            splits, read_raster_band_data(raster, int(band_number))
+            splits,
+            read_raster_band_data(raster, int(band_number)),
+            *index_columns(index_prefix, 0),
         )
         for band_number in bands
     }
@@ -497,6 +335,7 @@ def overlay_rasters(
     max_raster_memory_mb: float = 256,
     threads: int | None = None,
     nodata: str = "null",
+    index_prefix: str = INDEX_PREFIX,
 ) -> geopandas.GeoDataFrame:
     """Split features along multiple raster grids and attribute cell values
 
@@ -523,12 +362,16 @@ def overlay_rasters(
     nodata : {"null", "keep"}
         Whether cells holding a band's nodata value are attributed as null
         (NaN in a GeoDataFrame), the default, or as the value read.
+    index_prefix : str
+        Prefix of the cell index columns (default: "cell_")
 
     Returns
     -------
     geopandas.GeoDataFrame
-        Split features in the CRS of the input features, with cell indices in
-        columns "i_{n}", "j_{n}" for each distinct grid n, and one column of
+        Split features in the CRS of the input features. Each piece has a
+        "split_id" column numbering its feature's pieces from zero, its cell
+        in columns "cell_i_{n}" and "cell_j_{n}" for each distinct grid n, in
+        order of first appearance (-1 outside that grid), and one column of
         raster values per raster band, named by raster key (with a
         "_band_{n}" suffix for each band of a multi-band raster)
     """
@@ -544,6 +387,7 @@ def overlay_rasters(
                 max_raster_memory_mb=max_raster_memory_mb,
                 threads=threads,
                 nodata=nodata,
+                index_prefix=index_prefix,
             ).read_all()
         )
 
@@ -551,7 +395,7 @@ def overlay_rasters(
     rasters, grids = extend_rasters_metadata(rasters)
     prepare, split_func = _prepare_and_split_funcs(features)
     prepared = prepare(features)
-    splits = split_features_for_rasters(prepared, grids, split_func)
+    splits = split_features_for_rasters(prepared, grids, split_func, index_prefix)
 
     # to prevent a fragmented dataframe (and a memory explosion), add series to a dict
     # and then concat afterwards -- do not append to an existing dataframe
@@ -566,8 +410,7 @@ def overlay_rasters(
                 splits,
                 raster.path,
                 raster.bands,
-                f"i_{raster.grid_id}",
-                f"j_{raster.grid_id}",
+                *index_columns(index_prefix, raster.grid_id),
                 max_raster_memory_mb,
                 threads,
                 nodata,
@@ -577,8 +420,7 @@ def overlay_rasters(
                 band_number: get_raster_values_for_splits(
                     splits,
                     read_raster_band_data(raster.path, int(band_number)),
-                    f"i_{raster.grid_id}",
-                    f"j_{raster.grid_id}",
+                    *index_columns(index_prefix, raster.grid_id),
                 )
                 for band_number in raster.bands
             }
@@ -600,6 +442,8 @@ def overlay_rasters(
 def split_features(
     features: geopandas.GeoDataFrame,
     grid: GridDefinition,
+    *,
+    index_prefix: str = INDEX_PREFIX,
 ) -> geopandas.GeoDataFrame:
     """Split point, linestring or polygon features along a grid
 
@@ -613,17 +457,20 @@ def split_features(
         Point, LineString or Polygon features (multi-geometries are exploded)
     grid : GridDefinition
         Grid to split features along
+    index_prefix : str
+        Prefix of the cell index columns (default: "cell_")
 
     Returns
     -------
     geopandas.GeoDataFrame
-        Split features with grid cell indices in columns "index_i" and
-        "index_j" (set to -1 for features outside the grid)
+        Split features, with a "split_id" column numbering each feature's
+        pieces from zero, and each piece's grid cell in columns "cell_i_0" and
+        "cell_j_0" (-1 for pieces outside the grid)
     """
-    if features.empty:
-        return apply_indices(features, grid)
     return geopandas.GeoDataFrame.from_arrow(
-        iter_split_features_batches(features, grid).read_all()
+        iter_split_features_batches(
+            features, grid, index_prefix=index_prefix
+        ).read_all()
     )
 
 
@@ -666,10 +513,6 @@ def _geom_kinds(features: geopandas.GeoDataFrame) -> set:
         kind.replace("Multi", "")
         for kind in features.geometry.geom_type.dropna().unique()
     }
-
-
-def _crs_equal(a, b) -> bool:
-    return pyproj.CRS.from_user_input(a) == pyproj.CRS.from_user_input(b)
 
 
 def _describe_raster(raster) -> str:

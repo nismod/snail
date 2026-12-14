@@ -26,6 +26,8 @@ from snail.intersection import read_split_stream, to_geoarrow
 
 NROWS = NCOLS = 4
 TRANSFORM = (1, 0, 0, 0, 1, 0)
+#: the columns of every batch of split pieces
+PIECE_COLUMNS = ["geometry", "parent", "split_id", "cell_i", "cell_j"]
 
 
 def batches_of(stream):
@@ -446,7 +448,7 @@ class TestMixed:
 
         reader = pa.RecordBatchReader.from_stream(stream)
         schema = reader.schema
-        assert schema.names == ["geometry", "parent"]
+        assert schema.names == PIECE_COLUMNS
         assert schema.field("geometry").type == pa.binary()
         assert (
             schema.field("geometry").metadata[b"ARROW:extension:name"]
@@ -719,7 +721,7 @@ class TestStream:
             core_split_linestrings(to_geoarrow(linestrings), NROWS, NCOLS, TRANSFORM),
             requested,
         )
-        assert reader.schema.names == ["geometry", "parent"]
+        assert reader.schema.names == PIECE_COLUMNS
         list(reader)
 
     @pytest.mark.parametrize(
@@ -804,7 +806,7 @@ class TestStream:
 
             reader = pa.RecordBatchReader.from_stream(stream)
             schema = reader.schema
-            assert schema.names == ["geometry", "parent"]
+            assert schema.names == PIECE_COLUMNS
             metadata = schema.field("geometry").metadata
             assert metadata[b"ARROW:extension:name"] == extension
             # GeoArrow carries a geometry's CRS and edge type in a JSON object

@@ -154,35 +154,51 @@ def read_split_stream(stream) -> tuple[numpy.ndarray, numpy.ndarray]:
     parent: numpy.ndarray
         For each piece, the index of the geometry it was split from.
     """
+    geometry, parent, _ = _read_split_stream(stream)
+    return geometry, parent
+
+
+def _read_split_stream(stream):
+    """As :func:`read_split_stream`, also returning each piece's split_id"""
     reader = pyarrow.RecordBatchReader.from_stream(stream)
     geometry = []
     parent = []
+    split_id = []
     for batch in tqdm(reader):
         # read the batch as a frame rather than picking the geometry column
         # out first: the GeoArrow extension name is on the schema field, and
         # a column taken off a batch no longer carries it
         geometry.append(geopandas.GeoDataFrame.from_arrow(batch).geometry.to_numpy())
         parent.append(batch.column("parent").to_numpy())
+        split_id.append(batch.column("split_id").to_numpy())
     if not geometry:
-        return numpy.empty(0, dtype=object), numpy.empty(0, dtype=numpy.int64)
-    return numpy.concatenate(geometry), numpy.concatenate(parent)
+        return _no_pieces()
+    return (
+        numpy.concatenate(geometry),
+        numpy.concatenate(parent),
+        numpy.concatenate(split_id),
+    )
 
 
-def _splits_frame(features, geometry, parent, grid):
+def _no_pieces():
+    return (
+        numpy.empty(0, dtype=object),
+        numpy.empty(0, dtype=numpy.int64),
+        numpy.empty(0, dtype=numpy.int64),
+    )
+
+
+def _splits_frame(features, geometry, parent, split_id, grid):
     """Assemble split pieces back into a frame beside their parent features
 
     Each piece carries the attributes of the feature it came from, and a
-    "split" column numbering that feature's pieces from zero.
+    "split_id" column numbering that feature's pieces from zero.
     """
     # repeat each parent feature's attributes for each of its pieces
     splits_df = geopandas.GeoDataFrame(features.iloc[parent]).set_crs(
         grid.crs, allow_override=True
     )
-    # number each parent's pieces from zero
-    piece_counts = numpy.bincount(parent, minlength=len(features))
-    splits_df["split"] = numpy.arange(len(parent)) - numpy.repeat(
-        numpy.cumsum(piece_counts) - piece_counts, piece_counts
-    )
+    splits_df["split_id"] = split_id
     splits_df.geometry = geometry
     return splits_df
 
@@ -190,12 +206,12 @@ def _splits_frame(features, geometry, parent, grid):
 def _split(split_core, geometries, grid, encoding="geoarrow", **split_kwargs):
     """Split a geometry column, streaming batches through the extension"""
     if len(geometries) == 0:
-        return numpy.empty(0, dtype=object), numpy.empty(0, dtype=numpy.int64)
+        return _no_pieces()
     # The extension counts rows and columns: nrows spans the grid in y and
     # ncols in x, so they are the grid's height and width respectively.
     # Passed by name - transposing them silently moves the grid bounds,
     # which only shows up on a grid that is not square.
-    return read_split_stream(
+    return _read_split_stream(
         split_core(
             to_geoarrow(geometries, encoding=encoding),
             nrows=grid.height,
@@ -329,11 +345,13 @@ def split_features_for_rasters(
     features: geopandas.GeoDataFrame,
     grids: list[GridDefinition],
     split_func: Callable,
+    index_prefix: str = "cell_",
 ):
     """Split features on a list of grids, attaching cell indices
 
     Features are implicitly reprojected to each grid CRS for splitting and
-    indexing (columns "i_{n}", "j_{n}" refer to cells of the nth grid), then
+    indexing (columns "cell_i_{n}", "cell_j_{n}" refer to cells of the nth
+    grid), then
     returned in their original CRS. If either the features or a grid have no
     CRS defined, they are assumed to share the same CRS and no reprojection
     happens.
@@ -373,7 +391,9 @@ def split_features_for_rasters(
             crs_features = features.to_crs(grid.crs)
         crs_features = split_func(crs_features, grid)
         # save cell index for fast lookup of raster values
-        crs_features = apply_indices(crs_features, grid, f"i_{i}", f"j_{i}")
+        crs_features = apply_indices(
+            crs_features, grid, f"{index_prefix}i_{i}", f"{index_prefix}j_{i}"
+        )
         # transform back
         if source_crs is not None:
             features = crs_features.to_crs(source_crs)
@@ -445,14 +465,14 @@ def split_linestrings(
         )
         linestring_features = prepare_linestrings(linestring_features.copy())
     # split every feature in one call
-    geometry, parent = _split(
+    geometry, parent, split_id = _split(
         split_linestrings_core,
         linestring_features.geometry,
         grid,
         bounded=bounded,
     )
     logger.info(f"Split {len(linestring_features)} edges into {len(geometry)} pieces")
-    return _splits_frame(linestring_features, geometry, parent, grid)
+    return _splits_frame(linestring_features, geometry, parent, split_id, grid)
 
 
 def split_polygons(
@@ -461,9 +481,11 @@ def split_polygons(
     """Split polygons along a grid using the bounded C++ splitter."""
     # split every feature in one call: crossing into the extension per
     # feature costs far more than the splitting itself
-    geometry, parent = _split(split_polygons_core, polygon_features.geometry, grid)
+    geometry, parent, split_id = _split(
+        split_polygons_core, polygon_features.geometry, grid
+    )
     logger.info(f"Split {len(polygon_features)} features into {len(geometry)} pieces")
-    return _splits_frame(polygon_features, geometry, parent, grid)
+    return _splits_frame(polygon_features, geometry, parent, split_id, grid)
 
 
 def split_geometries(
@@ -499,10 +521,10 @@ def split_geometries(
     Returns
     -------
     geopandas.GeoDataFrame
-        One row per piece, with a ``"split"`` column numbering each feature's
-        pieces from zero.
+        One row per piece, with a ``"split_id"`` column numbering each
+        feature's pieces from zero.
     """
-    geometry, parent = _split(
+    geometry, parent, split_id = _split(
         split_geometries_core,
         features.geometry,
         grid,
@@ -510,7 +532,7 @@ def split_geometries(
         bounded=bounded,
     )
     logger.info(f"Split {len(features)} features into {len(geometry)} pieces")
-    return _splits_frame(features, geometry, parent, grid)
+    return _splits_frame(features, geometry, parent, split_id, grid)
 
 
 def _try_merge(geom):
