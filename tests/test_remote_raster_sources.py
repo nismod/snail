@@ -18,8 +18,9 @@ import xarray
 from rasterio.transform import xy
 from shapely.geometry import Point
 
-from snail.io import read_raster_metadata
-from snail.overlay import overlay_raster
+from snail.intersection import GridDefinition
+from snail.overlay import overlay
+from snail.sampling import RasterSampler
 
 TEST_REMOTE_RASTER = os.environ.get("SNAIL_TEST_REMOTE_RASTER", None) is not None
 
@@ -78,11 +79,13 @@ def test_large_geotiff_source_matches_direct_window_reads():
     features = geopandas.GeoDataFrame(
         {"sample": range(len(points))}, geometry=points, crs=crs
     )
-    grid, bands = read_raster_metadata(source)
+    with RasterSampler(source) as sampler:
+        grid = sampler.grid
+        bands = numpy.atleast_1d(sampler.sources[0].coords["band"]).tolist()
     assert grid.width > 0 and grid.height > 0
     assert band in bands
 
-    actual = overlay_raster(features, source, bands=[band], column="sampled")
+    actual = overlay(features, {"sampled": source}, bands=[band])
     assert len(actual) == len(points)
     assert {"cell_i_0", "cell_j_0", "sampled"}.issubset(actual.columns)
     _assert_values_match(actual["sampled"], expected)
@@ -161,7 +164,7 @@ def test_large_zarr_source_matches_direct_cell_values():
     filesystem = None
     try:
         dataset, data, filesystem = _open_gcs_zarr_dataarray(source, "hfls")
-        grid, bands = read_raster_metadata(data)
+        grid = GridDefinition.from_xarray(data)
         cells = _sample_cells(grid.width, grid.height)
         points = [
             Point(
@@ -179,7 +182,7 @@ def test_large_zarr_source_matches_direct_cell_values():
         features = geopandas.GeoDataFrame(
             {"sample": range(len(points))}, geometry=points, crs=grid.crs
         )
-        actual = overlay_raster(features, data, bands=[bands[0]], column="sampled")
+        actual = overlay(features, {"sampled": data})
         assert len(actual) == len(points)
         assert {"cell_i_0", "cell_j_0", "sampled"}.issubset(actual.columns)
         _assert_values_match(actual["sampled"], expected)

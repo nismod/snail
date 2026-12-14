@@ -13,8 +13,23 @@ from rasterio.transform import from_origin
 from rasterio.windows import Window
 from shapely.geometry import Point
 
-from snail.intersection import read_raster_values_for_splits
 from snail.overlay import overlay
+from snail.sampling import sample_cells
+
+
+def _read_bands(splits, raster, bands, **kwargs):
+    """A Series of each band's values at the splits' cells, NaN where missing"""
+    sample = sample_cells(
+        raster, splits["index_i"], splits["index_j"], bands=bands, **kwargs
+    )
+    values = sample.values.reshape(len(splits), -1)
+    result = {}
+    for column, band in enumerate(np.atleast_1d(sample.coords["band"])):
+        band_values = values[:, column]
+        if np.ma.getmaskarray(band_values).any():
+            band_values = band_values.astype(np.float64).filled(np.nan)
+        result[int(band)] = pd.Series(np.ma.getdata(band_values), index=splits.index)
+    return result
 
 
 class RecordingRaster:
@@ -71,7 +86,7 @@ def test_reader_preserves_order_duplicates_indices_and_invalid_cells():
         index=["first", "last", "outside", "duplicate", "far"],
     )
 
-    values = read_raster_values_for_splits(splits, raster, [1, 2])
+    values = _read_bands(splits, raster, [1, 2])
 
     assert_series_equal(
         values[1],
@@ -95,9 +110,9 @@ def test_reader_has_path_and_open_dataset_parity(two_band_raster):
         {"index_i": [0, 3, -1, 0], "index_j": [0, 3, 0, 0]},
         index=[4, 8, 9, 11],
     )
-    from_path = read_raster_values_for_splits(splits, two_band_raster, [1, 2])
+    from_path = _read_bands(splits, two_band_raster, [1, 2])
     with rasterio.open(two_band_raster) as dataset:
-        from_dataset = read_raster_values_for_splits(splits, dataset, [1, 2])
+        from_dataset = _read_bands(splits, dataset, [1, 2])
 
     for band in (1, 2):
         assert_series_equal(from_path[band], from_dataset[band])
@@ -108,7 +123,7 @@ def test_reader_reads_whole_native_blocks():
     raster = RecordingRaster()
     splits = pd.DataFrame({"index_i": [10, 30], "index_j": [20, 40]})
 
-    read_raster_values_for_splits(splits, raster, [1, 2], max_raster_memory_mb=1)
+    _read_bands(splits, raster, [1, 2], max_raster_memory_mb=1)
 
     assert raster.windows == [Window(0, 0, 256, 256)]
 
@@ -117,9 +132,7 @@ def test_reader_only_reads_occupied_blocks_with_bounded_buffers():
     raster = RecordingRaster()
     splits = pd.DataFrame({"index_i": [1, 900], "index_j": [1, 900]})
 
-    values = read_raster_values_for_splits(
-        splits, raster, [1, 2], max_raster_memory_mb=1
-    )
+    values = _read_bands(splits, raster, [1, 2], max_raster_memory_mb=1)
 
     assert values[1].tolist() == [1_001_025.0, 1_922_500.0]
     assert len(raster.windows) == 2
@@ -143,7 +156,7 @@ def test_reader_coalesces_adjacent_occupied_blocks(indices_i, indices_j, expecte
     raster = RecordingRaster()
     splits = pd.DataFrame({"index_i": indices_i, "index_j": indices_j})
 
-    read_raster_values_for_splits(splits, raster, [1, 2], max_raster_memory_mb=2)
+    _read_bands(splits, raster, [1, 2], max_raster_memory_mb=2)
 
     assert len(raster.windows) == 2
     assert expected in raster.windows
@@ -153,7 +166,7 @@ def test_reader_clips_native_blocks_at_raster_edges():
     raster = RecordingRaster(width=1000, height=1000)
     splits = pd.DataFrame({"index_i": [1, 999], "index_j": [1, 999]})
 
-    read_raster_values_for_splits(splits, raster, [1, 2], max_raster_memory_mb=1)
+    _read_bands(splits, raster, [1, 2], max_raster_memory_mb=1)
 
     assert Window(768, 768, 232, 232) in raster.windows
 
@@ -162,9 +175,7 @@ def test_reader_subdivides_oversized_occupied_block():
     raster = RecordingRaster(block_shape=(1024, 1024))
     splits = pd.DataFrame({"index_i": [1, 900], "index_j": [1, 900]})
 
-    values = read_raster_values_for_splits(
-        splits, raster, [1, 2], max_raster_memory_mb=1
-    )
+    values = _read_bands(splits, raster, [1, 2], max_raster_memory_mb=1)
 
     assert values[1].tolist() == [1_001_025.0, 1_922_500.0]
     assert len(raster.windows) == 2
@@ -176,34 +187,30 @@ def test_reader_subdivides_oversized_occupied_block():
 @pytest.mark.parametrize(
     ("splits", "message"),
     [
-        (pd.DataFrame({"index_i": [0.5], "index_j": [0]}), "index_i"),
-        (pd.DataFrame({"index_i": [0], "index_j": ["bad"]}), "index_j"),
+        (pd.DataFrame({"index_i": [0.5], "index_j": [0]}), r"^i must"),
+        (pd.DataFrame({"index_i": [0], "index_j": ["bad"]}), r"^j must"),
     ],
 )
 def test_reader_rejects_non_integer_indices(splits, message):
     with pytest.raises(ValueError, match=message):
-        read_raster_values_for_splits(splits, RecordingRaster(), [1])
+        _read_bands(splits, RecordingRaster(), [1])
 
 
 def test_reader_validates_bands_and_budget():
     splits = pd.DataFrame({"index_i": [0], "index_j": [0]})
     with pytest.raises(ValueError, match="positive"):
-        read_raster_values_for_splits(
-            splits, RecordingRaster(), [1], max_raster_memory_mb=0
-        )
+        _read_bands(splits, RecordingRaster(), [1], max_raster_memory_mb=0)
     with pytest.raises(ValueError, match="band"):
-        read_raster_values_for_splits(splits, RecordingRaster(), [3])
+        _read_bands(splits, RecordingRaster(), [3])
     with pytest.raises(ValueError, match="one pixel"):
-        read_raster_values_for_splits(
-            splits, RecordingRaster(), [1, 2], max_raster_memory_mb=0.000001
-        )
+        _read_bands(splits, RecordingRaster(), [1, 2], max_raster_memory_mb=0.000001)
 
 
 def test_reader_returns_nan_without_reading_when_all_cells_are_invalid():
     raster = RecordingRaster()
     splits = pd.DataFrame({"index_i": [-1, 5000], "index_j": [0, 5000]})
 
-    values = read_raster_values_for_splits(splits, raster, [1])
+    values = _read_bands(splits, raster, [1])
 
     assert values[1].isna().all()
     assert raster.windows == []
@@ -222,7 +229,7 @@ def test_reader_scales_to_many_sparse_blocks():
     )
 
     started = time.perf_counter()
-    values = read_raster_values_for_splits(splits, raster, [1], max_raster_memory_mb=1)
+    values = _read_bands(splits, raster, [1], max_raster_memory_mb=1)
 
     assert len(raster.windows) == count
     assert len(values[1]) == count
@@ -236,7 +243,7 @@ def test_windowed_raster_reads_do_not_leak_file_descriptors(two_band_raster):
     initial_fds = len(os.listdir(f"/proc/{os.getpid()}/fd"))
 
     for _ in range(100):
-        read_raster_values_for_splits(splits, two_band_raster, [1, 2])
+        _read_bands(splits, two_band_raster, [1, 2])
 
     gc.collect()
     final_fds = len(os.listdir(f"/proc/{os.getpid()}/fd"))
@@ -292,9 +299,7 @@ def test_reader_reads_only_occupied_blocks_when_tight_window_is_sparse():
     raster = RecordingRaster()
     splits = pd.DataFrame({"index_i": [1, 900], "index_j": [1, 900]})
 
-    values = read_raster_values_for_splits(
-        splits, raster, [1, 2], max_raster_memory_mb=64
-    )
+    values = _read_bands(splits, raster, [1, 2], max_raster_memory_mb=64)
 
     assert values[1].tolist() == [1_001_025.0, 1_922_500.0]
     assert sorted(
@@ -311,7 +316,7 @@ def test_reader_merges_occupied_blocks_into_rectangles():
     # in the first block row, then one block below, not the empty fourth one
     splits = pd.DataFrame({"index_i": [10, 300, 10], "index_j": [10, 10, 300]})
 
-    read_raster_values_for_splits(splits, raster, [1], max_raster_memory_mb=64)
+    _read_bands(splits, raster, [1], max_raster_memory_mb=64)
 
     assert raster.windows == [Window(0, 0, 512, 256), Window(0, 256, 256, 256)]
 
@@ -345,10 +350,8 @@ def test_threaded_reads_match_single_thread(tiled_raster, threads):
     j = rng.integers(-5, 605, 5_000)
     splits = pd.DataFrame({"index_i": i, "index_j": j})
 
-    single = read_raster_values_for_splits(splits, path, [1], max_raster_memory_mb=1)
-    threaded = read_raster_values_for_splits(
-        splits, path, [1], max_raster_memory_mb=1, threads=threads
-    )
+    single = _read_bands(splits, path, [1], max_raster_memory_mb=1)
+    threaded = _read_bands(splits, path, [1], max_raster_memory_mb=1, threads=threads)
 
     assert_series_equal(single[1], threaded[1])
     inside = (i >= 0) & (i < 700) & (j >= 0) & (j < 600)
@@ -363,7 +366,7 @@ def test_threads_with_open_dataset_read_in_calling_thread(tiled_raster):
     splits = pd.DataFrame({"index_i": [0, 699], "index_j": [0, 599]})
     with rasterio.open(path) as dataset:
         guarded = GuardedDataset(dataset, max_bytes=1024 * 1024)
-        values = read_raster_values_for_splits(splits, guarded, [1], threads=4)
+        values = _read_bands(splits, guarded, [1], threads=4)
 
     assert values[1].tolist() == [0.0, 599 * 700 + 699.0]
     assert guarded.windows
@@ -372,6 +375,6 @@ def test_threads_with_open_dataset_read_in_calling_thread(tiled_raster):
 def test_threads_must_be_positive(tiled_raster):
     path, _ = tiled_raster
     with pytest.raises(ValueError, match="threads"):
-        read_raster_values_for_splits(
+        _read_bands(
             pd.DataFrame({"index_i": [0], "index_j": [0]}), path, [1], threads=0
         )

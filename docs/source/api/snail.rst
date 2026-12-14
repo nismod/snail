@@ -65,10 +65,3 @@ snail.routing module
    :undoc-members:
    :show-inheritance:
 
-snail.tqdm\_standin module
---------------------------
-
-.. automodule:: snail.tqdm_standin
-   :members:
-   :undoc-members:
-   :show-inheritance:

@@ -1,6 +1,5 @@
 import logging
 import math
-import os
 from dataclasses import dataclass
 
 import geopandas
@@ -24,17 +23,8 @@ from snail.core.intersections import (
     split_polygons as split_polygons_core,
 )
 
-# optional progress bars
-if "SNAIL_PROGRESS" in os.environ and os.environ["SNAIL_PROGRESS"] in (
-    "1",
-    "TRUE",
-):
-    try:
-        from tqdm import tqdm
-    except ImportError:
-        from snail.tqdm_standin import tqdm_standin as tqdm
-else:
-    from snail.tqdm_standin import tqdm_standin as tqdm
+# Module-level logger
+logger = logging.getLogger(__name__)
 
 
 #: Batch size for splitting an in-memory geometry column.
@@ -161,7 +151,7 @@ def _read_split_stream(stream):
     split_id = []
     cell_i = []
     cell_j = []
-    for batch in tqdm(reader):
+    for batch in reader:
         # read the batch as a frame rather than picking the geometry column
         # out first: the GeoArrow extension name is on the schema field, and
         # a column taken off a batch no longer carries it
@@ -225,10 +215,6 @@ def _split(split_core, geometries, grid, encoding="geoarrow", **split_kwargs):
             **split_kwargs,
         )
     )
-
-
-# Module-level logger
-logger = logging.getLogger(__name__)
 
 
 def _is_xarray_dataarray(value):
@@ -489,58 +475,6 @@ def _split_geometries(
     )
     logger.info(f"Split {len(features)} features into {len(geometry)} pieces")
     return _splits_frame(features, geometry, parent, split_id, cell_i, cell_j, grid)
-
-
-def read_raster_values_for_splits(
-    splits: pandas.DataFrame,
-    raster,
-    bands,
-    index_i: str = "index_i",
-    index_j: str = "index_j",
-    max_raster_memory_mb: float = 256,
-    threads: int | None = None,
-    nodata: str = "null",
-) -> dict[int, pandas.Series]:
-    """Read raster bands at the cells of split features
-
-    Returns a Series for each band, aligned with ``splits``. Cells outside the
-    raster, and cells holding the band's nodata value (unless
-    ``nodata="keep"``), are NaN. Index columns use whole-raster coordinates
-    and must contain integer values.
-
-    This wraps :class:`snail.sampling.RasterSampler`, which is the better
-    choice when reading many batches: it keeps its datasets and threads open
-    between them.
-    """
-    from snail.sampling import RasterSampler, _integer_indices
-
-    bands = tuple(dict.fromkeys(int(b) for b in bands))
-    if not bands:
-        return {}
-    # check here, to name the columns in any error
-    _integer_indices(splits[index_i], index_i)
-    _integer_indices(splits[index_j], index_j)
-    with RasterSampler(
-        [raster],
-        bands=bands,
-        threads=threads,
-        max_raster_memory_mb=max_raster_memory_mb,
-        nodata=nodata,
-    ) as sampler:
-        sample = sampler.sample(splits[index_i], splits[index_j])[sampler.keys[0]]
-        source = sampler.sources[0]
-    result = {}
-    flat = sample.values.reshape(len(splits), source.size)
-    for column, (band, dtype) in enumerate(zip(source.bands, source.element_dtypes)):
-        # a sample holds all bands in one dtype: give each band back its own
-        values = flat[:, column].astype(dtype)
-        if numpy.ma.getmaskarray(values).any():
-            data = values.astype(numpy.result_type(values.dtype, numpy.float32))
-            data = data.filled(numpy.nan)
-        else:
-            data = numpy.ma.getdata(values)
-        result[int(band)] = pandas.Series(data, index=splits.index)
-    return result
 
 
 def idx_to_ij(idx: int, width: int, height: int) -> tuple[int]:

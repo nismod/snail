@@ -169,3 +169,29 @@ def test_core_get_cell_indices_warns():
             Point(1.5, 2.5), nrows=4, ncols=4, transform=GRID.transform
         )
     assert (i, j) == (1, 2)
+
+
+def test_raster_reading_helpers_warn_and_read(two_band_raster):
+    import snail.io
+
+    with _deprecated("snail.io.read_raster_metadata"):
+        grid, bands = snail.io.read_raster_metadata(two_band_raster)
+    assert bands == (1, 2)
+    assert grid == GridDefinition.from_raster(two_band_raster)
+    with _deprecated("snail.io.read_raster_band_data"):
+        band = snail.io.read_raster_band_data(two_band_raster, 2)
+    assert band[0, 0] == 100.0
+    with _deprecated("snail.io.band_column_name"):
+        assert snail.io.band_column_name("depth", 2, 2) == "depth_band_2"
+    rasters = pd.DataFrame({"path": [str(two_band_raster)]})
+    with _deprecated("snail.io.extend_rasters_metadata"):
+        rasters, grids = snail.io.extend_rasters_metadata(rasters)
+    assert rasters["bands"].tolist() == [(1, 2)] and grids == [grid]
+    with _deprecated("snail.io.read_rasters"):
+        read = [(n, data[0, 0]) for _, n, data in snail.io.read_rasters(rasters)]
+    assert read == [(1, 0.0), (2, 100.0)]
+    with _deprecated("snail.io.read_rasters"):
+        lazy = [
+            (n, float(d[0, 0])) for _, n, d in snail.io.read_rasters(rasters, lazy=True)
+        ]
+    assert lazy == read

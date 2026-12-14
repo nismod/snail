@@ -96,6 +96,9 @@ filterwarnings = [
     # These dependencies still use Affine's deprecated multiplication syntax.
     # The warnings are emitted inside the dependencies, not by snail code.
     "ignore::PendingDeprecationWarning",
+    # snail must not call its own deprecated functions; tests of them expect
+    # the warning with pytest.warns
+    "error::FutureWarning",
 ]
 
 [tool.ruff]

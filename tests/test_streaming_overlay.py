@@ -14,8 +14,9 @@ from geopandas.testing import assert_geodataframe_equal
 from shapely.geometry import LineString, Point
 
 import snail
-from snail.intersection import GridDefinition, read_raster_values_for_splits
+from snail.intersection import GridDefinition
 from snail.io import write_feature_batches
+from snail.sampling import sample_cells
 from snail.tensors import COORDS_METADATA, field_coords, flatten_tensors
 
 GRID = GridDefinition("EPSG:4326", 4, 4, (1, 0, 0, 0, -1, 4))
@@ -301,11 +302,11 @@ def test_reader_groups_mixed_dtype_vrt_bands(tmp_path):
   </SimpleSource></VRTRasterBand>
 </VRTDataset>"""
     )
-    splits = pd.DataFrame({"index_i": [0, 1], "index_j": [0, 1]})
+    both = sample_cells(vrt, [0, 1], [0, 1], bands=[1, 2])
+    byte = sample_cells(vrt, [0, 1], [0, 1], bands=[1])
 
-    values = read_raster_values_for_splits(splits, vrt, [1, 2])
-
-    assert values[1].dtype == np.dtype("uint8")
-    assert values[2].dtype == np.dtype("float32")
-    assert values[1].tolist() == [1, 1]
-    assert values[2].tolist() == [1.0, 1.0]
+    # read in a group per dtype, and given back in a dtype that holds both
+    assert both.values.dtype == np.dtype("float32")
+    assert both.values.tolist() == [[1.0, 1.0], [1.0, 1.0]]
+    assert byte.values.dtype == np.dtype("uint8")
+    assert byte.values.tolist() == [1, 1]

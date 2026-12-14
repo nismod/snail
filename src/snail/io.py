@@ -17,6 +17,7 @@ import rasterio
 import xarray
 import zarr
 
+from snail._deprecation import deprecated
 from snail.intersection import (
     GridDefinition,
     _is_xarray_dataarray,
@@ -67,105 +68,6 @@ def is_parquet(path, *, sniff: bool = False) -> bool:
     except OSError:
         # missing, a directory, a remote or GDAL virtual path: let GDAL try
         return False
-
-
-def band_column_name(key: str, band_number: int, number_of_bands: int) -> str:
-    """Name the output column for a raster band.
-
-    Single-band rasters attribute values in a column named by `key`,
-    multi-band rasters in a column per band, named "{key}_band_{band_number}".
-    """
-    if number_of_bands == 1:
-        return key
-    return f"{key}_band_{band_number}"
-
-
-def _is_rasterio_dataset(value) -> bool:
-    """True for an open rasterio dataset (duck-typed, covers the reader classes)"""
-    return isinstance(value, rasterio.DatasetReader) or (
-        hasattr(value, "read") and hasattr(value, "transform") and hasattr(value, "crs")
-    )
-
-
-@contextmanager
-def _open_raster(raster):
-    """Yield a rasterio dataset from either a path or an open dataset"""
-    if _is_rasterio_dataset(raster):
-        # already open - pass through, the caller owns closing it
-        yield raster
-    else:
-        with rasterio.open(raster) as dataset:
-            yield dataset
-
-
-def read_raster_band_data(
-    source: str | PathLike | xarray.DataArray,
-    band_number: int = 1,
-) -> numpy.ndarray | xarray.DataArray:
-    """Read a single band from a raster path, open rasterio dataset or DataArray"""
-    if band_number < 1:
-        raise ValueError(f"band_number must be >= 1, got {band_number}")
-    if _is_xarray_dataarray(source):
-        return _select_dataarray_band(source, band_number)
-
-    if _is_rasterio_dataset(source):
-        return source.read(band_number)
-
-    if isinstance(source, (str, PathLike)):
-        with rasterio.open(source) as dataset:
-            return dataset.read(band_number)
-
-    raise TypeError(
-        "Unsupported raster source; expected a path-like object, "
-        "an open rasterio dataset or an xarray.DataArray."
-    )
-
-
-def extend_rasters_metadata(
-    rasters: pandas.DataFrame,
-) -> tuple[pandas.DataFrame, list[GridDefinition]]:
-    grids = []
-    grid_ids = []
-    raster_bands = []
-
-    for raster in rasters.itertuples():
-        logger.info("Reading metadata from raster %s", raster.path)
-        grid, bands = read_raster_metadata(raster.path)
-
-        # add transform to list if not present
-        if grid not in grids:
-            grids.append(grid)
-
-        # record raster/transform details
-        grid_id = grids.index(grid)
-        grid_ids.append(grid_id)
-        raster_bands.append(bands)
-
-    rasters["grid_id"] = grid_ids
-    if "bands" in rasters.columns:
-        # fill any missing values with all the bands discovered in the raster
-        rasters["bands"] = [
-            discovered if given is None else given
-            for given, discovered in zip(rasters.bands, raster_bands)
-        ]
-    else:
-        rasters["bands"] = raster_bands
-
-    return rasters, grids
-
-
-def read_raster_metadata(
-    source: str | PathLike | xarray.DataArray,
-) -> tuple[GridDefinition, tuple[int]]:
-    """Read grid definition and band indexes from a raster path, an open
-    rasterio dataset or an xarray DataArray"""
-    if _is_xarray_dataarray(source):
-        return _read_dataarray_metadata(source)
-
-    with _open_raster(source) as dataset:
-        bands = dataset.indexes
-        grid = GridDefinition.from_rasterio(dataset)
-    return grid, bands
 
 
 def read_features(path, layer=None):
@@ -391,75 +293,6 @@ def write_grid_to_raster(
 
     with rasterio.open(output_path, "w", **profile) as dataset:
         dataset.write(array.astype(target_dtype, copy=False), 1)
-
-
-def _get_spatial_dims(data_array: xarray.DataArray) -> tuple[str, str]:
-    x_dim = data_array.rio.x_dim
-    y_dim = data_array.rio.y_dim
-    if not x_dim or not y_dim:
-        raise ValueError("DataArray lacks named spatial dimensions for x/y.")
-    return y_dim, x_dim
-
-
-def _select_dataarray_band(
-    data_array: xarray.DataArray, band_number: int
-) -> xarray.DataArray:
-    if band_number < 1:
-        raise ValueError(f"band_number must be >= 1, got {band_number}")
-    spatial_dims = set(_get_spatial_dims(data_array))
-    non_spatial_dims = [dim for dim in data_array.dims if dim not in spatial_dims]
-
-    if not non_spatial_dims:
-        if band_number != 1:
-            raise ValueError("Single-band DataArray only supports band_number=1.")
-        return data_array
-
-    if len(non_spatial_dims) > 1:
-        raise ValueError(
-            "DataArray has multiple non-spatial dimensions; select a single "
-            "band or reduce the array before calling read_raster_band_data."
-        )
-
-    band_dim = non_spatial_dims[0]
-    coord = data_array.coords.get(band_dim)
-    try:
-        if coord is not None and band_number in coord.values:
-            selected = data_array.sel({band_dim: band_number})
-        else:
-            selected = data_array.isel({band_dim: band_number - 1})
-    except (IndexError, KeyError) as exc:
-        raise ValueError(
-            f"Band index {band_number} is out of range for dimension {band_dim}."
-        ) from exc
-
-    return selected.squeeze(drop=True)
-
-
-def _read_dataarray_metadata(
-    data_array: xarray.DataArray,
-) -> tuple[GridDefinition, tuple[int]]:
-    spatial_dims = set(_get_spatial_dims(data_array))
-    non_spatial_dims = [dim for dim in data_array.dims if dim not in spatial_dims]
-
-    grid = GridDefinition.from_xarray(data_array)
-
-    if not non_spatial_dims:
-        band_numbers: tuple[int, ...] = (1,)
-    elif len(non_spatial_dims) == 1:
-        band_dim = non_spatial_dims[0]
-        band_size = data_array.sizes[band_dim]
-        if band_size < 1:
-            raise ValueError(
-                f"DataArray dimension '{band_dim}' has no elements to treat as bands."
-            )
-        band_numbers = tuple(range(1, band_size + 1))
-    else:
-        raise ValueError(
-            "DataArray has multiple non-spatial dimensions; provide a single "
-            "band DataArray when reading metadata."
-        )
-
-    return grid, band_numbers
 
 
 #: Key, in the GeoParquet file metadata and the Zarr store's attributes, of
@@ -737,3 +570,236 @@ def _write_labels(group, dim, labels):
     )
     array[:] = labels
     array.attrs.update(attrs)
+
+
+# -- Deprecated in 0.7 -------------------------------------------------------
+#
+# 0.6's helpers for reading a raster a band at a time, kept for one release.
+# snail.overlay and snail.sampling.RasterSampler read rasters of any number of
+# bands or dimensions, and GridDefinition.from_raster or .from_xarray gives a
+# raster's grid.
+
+
+def band_column_name(key: str, band_number: int, number_of_bands: int) -> str:
+    """Deprecated: :func:`snail.tensors.flat_names` names value columns"""
+    deprecated("snail.io.band_column_name", "snail.tensors.flat_names")
+    return _band_column_name(key, band_number, number_of_bands)
+
+
+def read_raster_band_data(source, band_number: int = 1):
+    """Deprecated: use :func:`snail.sampling.sample_cells`, or rasterio or xarray
+
+    Reads a single band from a raster path, open rasterio dataset or
+    DataArray.
+    """
+    deprecated("snail.io.read_raster_band_data", "snail.sampling.sample_cells")
+    return _read_raster_band_data(source, band_number)
+
+
+def read_raster_metadata(source):
+    """Deprecated: use :meth:`GridDefinition.from_raster` or ``.from_xarray``
+
+    The grid and band numbers of a raster path, open rasterio dataset or
+    DataArray.
+    """
+    deprecated("snail.io.read_raster_metadata", "GridDefinition.from_raster")
+    return _read_raster_metadata(source)
+
+
+def extend_rasters_metadata(rasters):
+    """Deprecated: :func:`snail.overlay` reads the grid and bands of rasters
+
+    Adds "grid_id" and "bands" columns to a rasters table, and returns it
+    with the list of distinct grids.
+    """
+    deprecated("snail.io.extend_rasters_metadata", "snail.overlay")
+    return _extend_rasters_metadata(rasters)
+
+
+def read_rasters(rasters, lazy: bool = False):
+    """Deprecated: use :func:`snail.overlay` or :class:`snail.sampling.RasterSampler`
+
+    Yields ``(raster, band_number, data)`` for each band of each raster in
+    a table with "path" and "bands" columns.
+    """
+    deprecated("snail.io.read_rasters", "snail.sampling.RasterSampler")
+    for raster in rasters.itertuples():
+        source = (
+            xarray.open_dataarray(raster.path, engine="rasterio", chunks="auto")
+            if lazy
+            else raster.path
+        )
+        try:
+            for band_number in raster.bands:
+                yield raster, band_number, _read_raster_band_data(source, band_number)
+        finally:
+            if lazy:
+                source.close()
+
+
+def _band_column_name(key: str, band_number: int, number_of_bands: int) -> str:
+    """Name the output column for a raster band.
+
+    Single-band rasters attribute values in a column named by `key`,
+    multi-band rasters in a column per band, named "{key}_band_{band_number}".
+    """
+    if number_of_bands == 1:
+        return key
+    return f"{key}_band_{band_number}"
+
+
+def _is_rasterio_dataset(value) -> bool:
+    """True for an open rasterio dataset (duck-typed, covers the reader classes)"""
+    return isinstance(value, rasterio.DatasetReader) or (
+        hasattr(value, "read") and hasattr(value, "transform") and hasattr(value, "crs")
+    )
+
+
+@contextmanager
+def _open_raster(raster):
+    """Yield a rasterio dataset from either a path or an open dataset"""
+    if _is_rasterio_dataset(raster):
+        # already open - pass through, the caller owns closing it
+        yield raster
+    else:
+        with rasterio.open(raster) as dataset:
+            yield dataset
+
+
+def _read_raster_band_data(
+    source: str | PathLike | xarray.DataArray,
+    band_number: int = 1,
+) -> numpy.ndarray | xarray.DataArray:
+    """Read a single band from a raster path, open rasterio dataset or DataArray"""
+    if band_number < 1:
+        raise ValueError(f"band_number must be >= 1, got {band_number}")
+    if _is_xarray_dataarray(source):
+        return _select_dataarray_band(source, band_number)
+
+    if _is_rasterio_dataset(source):
+        return source.read(band_number)
+
+    if isinstance(source, (str, PathLike)):
+        with rasterio.open(source) as dataset:
+            return dataset.read(band_number)
+
+    raise TypeError(
+        "Unsupported raster source; expected a path-like object, "
+        "an open rasterio dataset or an xarray.DataArray."
+    )
+
+
+def _extend_rasters_metadata(
+    rasters: pandas.DataFrame,
+) -> tuple[pandas.DataFrame, list[GridDefinition]]:
+    grids = []
+    grid_ids = []
+    raster_bands = []
+
+    for raster in rasters.itertuples():
+        logger.info("Reading metadata from raster %s", raster.path)
+        grid, bands = _read_raster_metadata(raster.path)
+
+        # add transform to list if not present
+        if grid not in grids:
+            grids.append(grid)
+
+        # record raster/transform details
+        grid_id = grids.index(grid)
+        grid_ids.append(grid_id)
+        raster_bands.append(bands)
+
+    rasters["grid_id"] = grid_ids
+    if "bands" in rasters.columns:
+        # fill any missing values with all the bands discovered in the raster
+        rasters["bands"] = [
+            discovered if given is None else given
+            for given, discovered in zip(rasters.bands, raster_bands)
+        ]
+    else:
+        rasters["bands"] = raster_bands
+
+    return rasters, grids
+
+
+def _read_raster_metadata(
+    source: str | PathLike | xarray.DataArray,
+) -> tuple[GridDefinition, tuple[int]]:
+    """Read grid definition and band indexes from a raster path, an open
+    rasterio dataset or an xarray DataArray"""
+    if _is_xarray_dataarray(source):
+        return _read_dataarray_metadata(source)
+
+    with _open_raster(source) as dataset:
+        bands = dataset.indexes
+        grid = GridDefinition.from_rasterio(dataset)
+    return grid, bands
+
+
+def _get_spatial_dims(data_array: xarray.DataArray) -> tuple[str, str]:
+    x_dim = data_array.rio.x_dim
+    y_dim = data_array.rio.y_dim
+    if not x_dim or not y_dim:
+        raise ValueError("DataArray lacks named spatial dimensions for x/y.")
+    return y_dim, x_dim
+
+
+def _select_dataarray_band(
+    data_array: xarray.DataArray, band_number: int
+) -> xarray.DataArray:
+    if band_number < 1:
+        raise ValueError(f"band_number must be >= 1, got {band_number}")
+    spatial_dims = set(_get_spatial_dims(data_array))
+    non_spatial_dims = [dim for dim in data_array.dims if dim not in spatial_dims]
+
+    if not non_spatial_dims:
+        if band_number != 1:
+            raise ValueError("Single-band DataArray only supports band_number=1.")
+        return data_array
+
+    if len(non_spatial_dims) > 1:
+        raise ValueError(
+            "DataArray has multiple non-spatial dimensions; select a single "
+            "band or reduce the array before calling read_raster_band_data."
+        )
+
+    band_dim = non_spatial_dims[0]
+    coord = data_array.coords.get(band_dim)
+    try:
+        if coord is not None and band_number in coord.values:
+            selected = data_array.sel({band_dim: band_number})
+        else:
+            selected = data_array.isel({band_dim: band_number - 1})
+    except (IndexError, KeyError) as exc:
+        raise ValueError(
+            f"Band index {band_number} is out of range for dimension {band_dim}."
+        ) from exc
+
+    return selected.squeeze(drop=True)
+
+
+def _read_dataarray_metadata(
+    data_array: xarray.DataArray,
+) -> tuple[GridDefinition, tuple[int]]:
+    spatial_dims = set(_get_spatial_dims(data_array))
+    non_spatial_dims = [dim for dim in data_array.dims if dim not in spatial_dims]
+
+    grid = GridDefinition.from_xarray(data_array)
+
+    if not non_spatial_dims:
+        band_numbers: tuple[int, ...] = (1,)
+    elif len(non_spatial_dims) == 1:
+        band_dim = non_spatial_dims[0]
+        band_size = data_array.sizes[band_dim]
+        if band_size < 1:
+            raise ValueError(
+                f"DataArray dimension '{band_dim}' has no elements to treat as bands."
+            )
+        band_numbers = tuple(range(1, band_size + 1))
+    else:
+        raise ValueError(
+            "DataArray has multiple non-spatial dimensions; provide a single "
+            "band DataArray when reading metadata."
+        )
+
+    return grid, band_numbers

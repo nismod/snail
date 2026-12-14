@@ -12,7 +12,6 @@ from snail.io import (
     is_parquet,
     open_feature_batches,
     read_layer_names,
-    read_raster_metadata,
     write_feature_batches,
     write_split_dataset,
 )
@@ -285,7 +284,7 @@ def split(args):
         sys.exit("Error: Expected either --layer or --all-layers, not both")
 
     if args.raster:
-        grid, _ = read_raster_metadata(args.raster)
+        grid = GridDefinition.from_raster(args.raster)
     else:
         width = args.width
         height = args.height

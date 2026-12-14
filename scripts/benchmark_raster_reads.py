@@ -7,7 +7,7 @@ import pandas as pd
 from rasterio.io import MemoryFile
 from rasterio.transform import from_origin
 
-from snail.intersection import read_raster_values_for_splits
+from snail.sampling import sample_cells
 
 
 class CountingDataset:
@@ -66,8 +66,12 @@ def main():
                 dataset = CountingDataset(source)
                 splits = pd.DataFrame({"index_i": ii, "index_j": jj})
                 started = time.perf_counter()
-                read_raster_values_for_splits(
-                    splits, dataset, [1, 2], max_raster_memory_mb=16
+                sample_cells(
+                    dataset,
+                    splits["index_i"],
+                    splits["index_j"],
+                    bands=[1, 2],
+                    max_raster_memory_mb=16,
                 )
                 elapsed = time.perf_counter() - started
                 print(

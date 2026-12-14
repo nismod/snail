@@ -47,6 +47,11 @@ def test_write_grid_to_raster(tmp_path):
     assert_array_equal(data, array.astype("float32"))
 
 
+# 0.6 helpers, deprecated in 0.7: the warnings are tested in test_deprecated
+_deprecated = pytest.mark.filterwarnings("ignore::FutureWarning")
+
+
+@_deprecated
 def test_read_raster_metadata_from_dataarray(sample_dataarray):
     data_array, transform = sample_dataarray
     grid, bands = read_raster_metadata(data_array)
@@ -57,6 +62,7 @@ def test_read_raster_metadata_from_dataarray(sample_dataarray):
     assert bands == (1,)
 
 
+@_deprecated
 def test_read_raster_metadata_from_multiband_dataarray(sample_dataarray):
     xr = pytest.importorskip("xarray")
     data_array, _ = sample_dataarray
@@ -69,6 +75,7 @@ def test_read_raster_metadata_from_multiband_dataarray(sample_dataarray):
     assert bands == (1, 2)
 
 
+@_deprecated
 def test_read_raster_band_data_from_dataarray(sample_dataarray):
     data_array, _ = sample_dataarray
     result = read_raster_band_data(data_array, band_number=1)
@@ -77,6 +84,7 @@ def test_read_raster_band_data_from_dataarray(sample_dataarray):
     assert result.dims == data_array.dims
 
 
+@_deprecated
 def test_read_raster_band_data_rejects_zero_band_for_path():
     path = Path(__file__).parent / "integration" / "range.tif"
 
@@ -84,6 +92,7 @@ def test_read_raster_band_data_rejects_zero_band_for_path():
         read_raster_band_data(path, band_number=0)
 
 
+@_deprecated
 def test_read_raster_band_data_rejects_zero_band_for_dataarray(
     sample_dataarray,
 ):
@@ -93,6 +102,7 @@ def test_read_raster_band_data_rejects_zero_band_for_dataarray(
         read_raster_band_data(data_array, band_number=0)
 
 
+@_deprecated
 def test_read_raster_band_data_from_multiband_dataarray(sample_dataarray):
     data_array, _ = sample_dataarray
 
