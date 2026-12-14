@@ -8,7 +8,6 @@ from shapely import from_wkt
 from shapely.geometry import LineString, Point, Polygon
 
 from snail.cli import _default_output_path, _expand_layers, snail
-from snail.overlay import _geom_kinds
 
 
 def _run_4x4_split(features_path, output_path):
@@ -111,7 +110,7 @@ def test_split_all_layers(tmp_path, two_band_raster, lines_over_raster):
 
     for layer in ("first", "second"):
         splits = gpd.read_file(output_path, layer=layer)
-        assert_array_equal(splits["two_band_band_1"].values, [0.0, 1.0, 22.0])
+        assert_array_equal(splits["two_band"].values, [0.0, 1.0, 22.0])
 
 
 def test_process_default_output_and_wildcard_layers(
@@ -179,31 +178,6 @@ def test_cli_without_command_prints_help(capsys):
 
     captured = capsys.readouterr()
     assert "usage: snail" in captured.out
-
-
-class TestGeomKinds:
-    """Report on geometry kinds within a layer"""
-
-    def test_multi_part_counts_as_its_single_part_kind(self):
-        """Multi/LineString is all of a kind"""
-        both = gpd.GeoSeries.from_wkt(
-            [
-                "LINESTRING (0.5 0.5, 1.5 1.5)",
-                "MULTILINESTRING ((2.5 2.5, 3.5 3.5))",
-            ]
-        )
-        assert _geom_kinds(gpd.GeoDataFrame(geometry=both)) == {"LineString"}
-
-    def test_different_kinds_are_counted_separately(self):
-        mixed = gpd.GeoSeries([Point(0.5, 0.5), LineString([(1.5, 1.5), (2.5, 2.5)])])
-        assert _geom_kinds(gpd.GeoDataFrame(geometry=mixed)) == {
-            "Point",
-            "LineString",
-        }
-
-    def test_nulls_are_ignored(self):
-        with_null = gpd.GeoSeries([LineString([(0.5, 0.5), (1.5, 1.5)]), None])
-        assert _geom_kinds(gpd.GeoDataFrame(geometry=with_null)) == {"LineString"}
 
 
 @pytest.fixture

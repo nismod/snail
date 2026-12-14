@@ -12,16 +12,20 @@ than the memory budget, and reads them in a thread pool that lives as long
 as the sampler, with one open dataset per thread for each raster.
 """
 
+import datetime
 import logging
+import math
 import os
+import re
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from itertools import pairwise
+from itertools import pairwise, product
 from pathlib import Path
 
+import dask.array
 import numpy
 import pandas
 import rasterio
@@ -30,6 +34,7 @@ import rasterio.io
 import rasterio.windows
 import xarray
 from rasterio._env import get_gdal_config, set_gdal_config
+from rioxarray.exceptions import RioXarrayError
 
 from snail.intersection import GridDefinition
 
@@ -40,6 +45,10 @@ logger = logging.getLogger(__name__)
 #: holds every decoded block of a long stream, and on a large machine
 #: dominates peak memory without making reads faster.
 GDAL_CACHE_MB = 256
+
+#: Window granularity, as (rows, columns), for a lazily loaded array raster
+#: that does not say how it is stored
+LAZY_BLOCK_SHAPE = (512, 512)
 
 
 def default_threads() -> int:
@@ -52,10 +61,13 @@ class Sample:
     """Values of one raster at a batch of cells
 
     ``values`` has one row per requested cell and one further axis per entry
-    of ``dims``; for a rasterio raster, that is a ``band`` axis labelled with
-    band numbers in ``coords["band"]``. Cells outside the grid, and (unless
-    sampled with ``nodata="keep"``) cells holding the band's nodata value,
-    are masked.
+    of ``dims``, labelled by ``coords``. A rasterio raster's bands are a
+    ``band`` dimension labelled with band numbers; an xarray raster keeps its
+    own dimensions other than the spatial ones. When a single band is read,
+    there is no ``band`` axis, and ``coords["band"]`` is that band's label.
+
+    Cells outside the grid, and (unless sampled with ``nodata="keep"``) cells
+    holding the raster's nodata value, or NaN in an xarray raster, are masked.
     """
 
     values: numpy.ma.MaskedArray
@@ -90,24 +102,29 @@ class RasterSampler:
     Parameters
     ----------
     rasters
-        A raster path (or GDAL dataset name), an open rasterio dataset, a list
-        of them, or a DataFrame with a ``path`` column and optional ``key``
-        and ``bands`` columns, as for :func:`snail.overlay.overlay_rasters`.
-        All must share one grid.
+        A raster, a list of them, or a DataFrame with a ``path`` column and
+        optional ``key`` and ``bands`` columns, as for
+        :func:`snail.overlay.overlay_rasters`. A raster is a path (or GDAL
+        dataset name), an open rasterio dataset, an xarray DataArray
+        (in memory, lazily loaded, or backed by dask or Zarr), or a numpy or
+        dask array whose last two axes are rows and columns. All must share
+        one grid.
     bands
-        Band numbers to read from every raster (default: all bands, or a
-        DataFrame's ``bands`` column).
+        Labels of the bands to read from every raster, along its ``band``
+        dimension: band numbers for a rasterio raster (default: all bands, or
+        a DataFrame's ``bands`` column).
     threads
-        Threads to read with (default: :func:`default_threads`). Paths, and
-        rasterio datasets that can be reopened by name, are read in the pool,
-        each thread with its own open dataset. Other datasets are read in the
-        calling thread.
+        Threads to read with (default: :func:`default_threads`). Paths,
+        rasterio datasets that can be reopened by name, and dask-backed
+        arrays are read in the pool, rasterio rasters with one open dataset
+        per thread. Other lazily loaded rasters are read in the calling
+        thread, and arrays in memory are indexed directly.
     max_raster_memory_mb
         Total size of the read buffers held at once, in MiB, across threads.
         The GDAL block cache is separate: see :data:`GDAL_CACHE_MB`.
     nodata
-        ``"null"`` (the default) masks cells holding a band's nodata value;
-        ``"keep"`` returns them as read.
+        ``"null"`` (the default) masks cells holding a raster's nodata value,
+        and NaN in an xarray raster; ``"keep"`` returns them as read.
     """
 
     def __init__(
@@ -139,6 +156,9 @@ class RasterSampler:
                 "Rasters sampled together must share one grid; sample rasters "
                 "on different grids with one RasterSampler each"
             )
+        shapes = {(source.width, source.height) for source in self.sources}
+        if len(shapes) > 1:
+            raise ValueError("Rasters sampled together must have the same shape")
         self.grid = grids.pop() if grids else None
         self.width = self.sources[0].width
         self.height = self.sources[0].height
@@ -174,7 +194,7 @@ class RasterSampler:
             self._cache.__enter__()
         if pool is not None and self._pool is None:
             self._pool, self._own_pool = pool, False
-        if self._pool is None and any(s.reopen_name for s in self.sources):
+        if self._pool is None and any(s.pooled for s in self.sources):
             self._pool = ThreadPoolExecutor(self.threads, "snail-raster")
         return self
 
@@ -217,8 +237,10 @@ class RasterSampler:
         )
         cell_j, cell_i = numpy.divmod(cells, self.width)
 
+        # each raster's values as (cell, element): its non-spatial axes
+        # flattened, in C order
         cell_values = {
-            source.key: numpy.empty((len(cells), len(source.bands)), source.dtype)
+            source.key: numpy.empty((len(cells), source.size), source.dtype)
             for source in self.sources
         }
         if len(cells):
@@ -226,34 +248,39 @@ class RasterSampler:
 
         samples = {}
         for source in self.sources:
-            values = numpy.zeros((len(ii), len(source.bands)), source.dtype)
+            values = numpy.zeros((len(ii), source.size), source.dtype)
             mask = numpy.ones(values.shape, dtype=bool)
             values[positions] = cell_values[source.key][inverse]
             mask[positions] = False
             if self.nodata == "null":
                 mask |= source.nodata_mask(values)
+            shape = (len(ii), *source.shape)
             samples[source.key] = Sample(
-                numpy.ma.MaskedArray(values, mask),
-                ("band",),
-                {"band": numpy.array(source.bands)},
+                numpy.ma.MaskedArray(values.reshape(shape), mask.reshape(shape)),
+                source.dims,
+                source.coords,
             )
         return samples
 
     def _read(self, cell_i, cell_j, cell_values):
-        pooled = self._pool is not None and any(s.reopen_name for s in self.sources)
-        local = any(not s.reopen_name for s in self.sources)
+        pooled = self._pool is not None and any(s.pooled for s in self.sources)
+        local = any(s.windowed and not s.pooled for s in self.sources)
         buffers = (self.threads if pooled else 0) + (1 if local else 0)
-        budget = self._budget // buffers
+        budget = self._budget // max(buffers, 1)
         all_cells = numpy.arange(len(cell_i))
+        out = [cell_values[source.key] for source in self.sources]
         plans = {}
         tasks = []
         for index, source in enumerate(self.sources):
-            for (bytes_per_pixel, block_shape), group in source.band_groups():
+            if not source.windowed:
+                out[index][:] = source.read_cells(cell_i, cell_j)
+                continue
+            for bytes_per_pixel, block_shape, columns in source.read_groups():
                 max_pixels = budget // bytes_per_pixel
                 if max_pixels < 1:
                     raise ValueError(
                         "max_raster_memory_mb is too small to read one pixel "
-                        "across the requested bands"
+                        f"of raster {source.key!r}"
                     )
                 key = (block_shape, max_pixels)
                 if key not in plans:
@@ -268,18 +295,15 @@ class RasterSampler:
                             max_pixels,
                         )
                     )
-                columns = [source.bands.index(band) for band in group]
                 for window, cells in plans[key]:
-                    tasks.append((index, group, columns, window, cells))
-
-        out = [cell_values[source.key] for source in self.sources]
+                    tasks.append((index, columns, window, cells))
 
         def read(task, dataset):
-            index, group, columns, window, cells = task
-            data = dataset.read(indexes=group, window=window)
+            index, columns, window, cells = task
+            data = self.sources[index].read_window(columns, window, dataset)
             rows = cell_j[cells] - int(window.row_off)
             cols = cell_i[cells] - int(window.col_off)
-            # windows of one raster and band group serve disjoint cells, so
+            # windows of one raster and group serve disjoint cells, so
             # threads never write the same elements
             out[index][numpy.ix_(cells, columns)] = data[:, rows, cols].T
 
@@ -288,23 +312,27 @@ class RasterSampler:
             futures = [
                 self._pool.submit(lambda t=task: read(t, self._thread_dataset(t[0])))
                 for task in tasks
-                if self.sources[task[0]].reopen_name
+                if self.sources[task[0]].pooled
             ]
         try:
             for task in tasks:
                 source = self.sources[task[0]]
-                if not (pooled and source.reopen_name):
+                if not (pooled and source.pooled):
                     read(task, source.calling_thread_dataset())
         finally:
             for future in futures:
                 future.result()
 
     def _thread_dataset(self, index):
+        """The dataset a reader thread reads source ``index`` through"""
+        reopen_name = getattr(self.sources[index], "reopen_name", None)
+        if reopen_name is None:
+            return None
         datasets = getattr(self._local, "datasets", None)
         if datasets is None:
             datasets = self._local.datasets = {}
         if index not in datasets:
-            dataset = rasterio.open(self.sources[index].reopen_name)
+            dataset = rasterio.open(reopen_name)
             with self._opened_lock:
                 self._opened.append(dataset)
             datasets[index] = dataset
@@ -318,7 +346,7 @@ class _Described(list):
 def describe_rasters(table: pandas.DataFrame) -> "_Described":
     """Read what a sampler needs to know about each raster in a rasters table"""
     return _Described(
-        _RasterSource.describe(row.path, row.key, getattr(row, "bands", None))
+        _describe(row.path, row.key, getattr(row, "bands", None))
         for row in table.itertuples()
     )
 
@@ -344,9 +372,68 @@ def sample_cells(
         return sampler.sample(i, j)[sampler.keys[0]]
 
 
+def flat_names(key: str, dims: tuple[str, ...], coords: dict) -> list[str]:
+    """A name for each element of a raster's values, in C order
+
+    ``{key}`` for a scalar, else ``{key}_{dim}_{value}`` for each dimension
+    in turn: ``depth_band_2``, ``depth_rp_100_epoch_2050``. Integers are
+    written as they are, floats in their shortest round-trip form, dates in
+    ISO form (with the time only if it is not midnight), and strings with
+    characters other than letters, digits, ``.``, ``_`` and ``-`` replaced
+    by ``-``. Nothing parses these names back: the labels are in ``coords``.
+    """
+    labels = [[f"{dim}_{_format_label(v)}" for v in coords[dim]] for dim in dims]
+    return ["_".join((key, *combination)) for combination in product(*labels)]
+
+
+def _format_label(value) -> str:
+    if isinstance(value, (numpy.datetime64, datetime.datetime, datetime.date)):
+        timestamp = pandas.Timestamp(value)
+        if timestamp == timestamp.normalize():
+            return timestamp.date().isoformat()
+        return timestamp.isoformat()
+    if isinstance(value, (bool, numpy.bool_)):
+        return str(bool(value))
+    if isinstance(value, (int, numpy.integer)):
+        return str(int(value))
+    if isinstance(value, (float, numpy.floating)):
+        value = float(value)
+        return str(int(value)) if value.is_integer() else repr(value)
+    return re.sub(r"[^A-Za-z0-9._-]", "-", str(value))
+
+
+def _describe(raster, key, bands=None):
+    """Describe a raster for a sampler, by the kind of raster it is"""
+    if isinstance(raster, (str, os.PathLike)) or hasattr(raster, "read"):
+        # anything that reads like a rasterio dataset is read as one
+        return _RasterioSource.describe(raster, key, bands)
+    if isinstance(raster, (xarray.DataArray, numpy.ndarray, dask.array.Array)):
+        return _ArraySource.describe(raster, key, bands)
+    raise TypeError(
+        f"Unsupported raster {raster!r}: expected a path, a rasterio dataset, "
+        "an xarray DataArray, or a numpy or dask array"
+    )
+
+
+def _band_selection(labels, bands):
+    """Positions of the selected bands among a raster's band labels"""
+    if bands is None:
+        return list(range(len(labels)))
+    labels = list(labels)
+    missing = [band for band in bands if band not in labels]
+    if missing:
+        raise ValueError(f"Raster does not contain band(s) {missing}")
+    return [labels.index(band) for band in dict.fromkeys(bands)]
+
+
 @dataclass
-class _RasterSource:
-    """What a sampler needs to know to read one raster"""
+class _RasterioSource:
+    """What a sampler needs to know to read one rasterio raster
+
+    Its bands are a ``band`` dimension, and read in groups: rasterio reads
+    one data type at a time, and bands with different block layouts need
+    different window plans.
+    """
 
     key: str
     dataset: object  # an open dataset given by the caller, or None for a path
@@ -355,10 +442,11 @@ class _RasterSource:
     width: int
     height: int
     bands: list[int]
-    band_count: int  # all the raster's bands, selected or not
-    band_dtypes: dict[int, numpy.dtype]
-    block_shapes: dict[int, tuple[int, int]]
-    nodata: dict[int, float | None]
+    band_dtypes: list[numpy.dtype]
+    block_shapes: list[tuple[int, int]]
+    nodata: list[float | None]
+
+    windowed = True
 
     @classmethod
     def describe(cls, raster, key, bands=None):
@@ -370,10 +458,7 @@ class _RasterSource:
     @classmethod
     def _from_dataset(cls, dataset, key, bands, given, reopen_name):
         indexes = tuple(dataset.indexes)
-        bands = list(indexes if bands is None else dict.fromkeys(map(int, bands)))
-        invalid = [band for band in bands if band not in indexes]
-        if invalid:
-            raise ValueError(f"Raster does not contain band(s) {invalid}")
+        selected = _band_selection(indexes, bands)
         nodatavals = getattr(dataset, "nodatavals", None) or (None,) * len(indexes)
         grid = None
         if hasattr(dataset, "transform"):
@@ -385,44 +470,59 @@ class _RasterSource:
             grid=grid,
             width=dataset.width,
             height=dataset.height,
-            bands=bands,
-            band_count=len(indexes),
-            band_dtypes={b: numpy.dtype(dataset.dtypes[b - 1]) for b in bands},
-            block_shapes={b: tuple(dataset.block_shapes[b - 1]) for b in bands},
-            nodata={b: nodatavals[b - 1] for b in bands},
+            bands=[indexes[p] for p in selected],
+            band_dtypes=[numpy.dtype(dataset.dtypes[p]) for p in selected],
+            block_shapes=[tuple(dataset.block_shapes[p]) for p in selected],
+            nodata=[nodatavals[p] for p in selected],
         )
 
     @property
-    def dtype(self) -> numpy.dtype:
-        return numpy.result_type(*self.band_dtypes.values())
+    def pooled(self) -> bool:
+        return self.reopen_name is not None
 
-    def band_groups(self):
-        """Bands that can be read together: rasterio reads one dtype at a
-        time, and bands with different block layouts need different plans"""
+    @property
+    def size(self) -> int:
+        return len(self.bands)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return () if len(self.bands) == 1 else (len(self.bands),)
+
+    @property
+    def dims(self) -> tuple[str, ...]:
+        return () if len(self.bands) == 1 else ("band",)
+
+    @property
+    def coords(self) -> dict:
+        if len(self.bands) == 1:
+            return {"band": self.bands[0]}
+        return {"band": numpy.array(self.bands)}
+
+    @property
+    def dtype(self) -> numpy.dtype:
+        return numpy.result_type(*self.band_dtypes)
+
+    @property
+    def element_dtypes(self) -> list[numpy.dtype]:
+        return self.band_dtypes
+
+    def read_groups(self):
         groups = defaultdict(list)
-        for band in self.bands:
-            groups[(self.band_dtypes[band], self.block_shapes[band])].append(band)
-        for (dtype, block_shape), group in groups.items():
-            yield (dtype.itemsize * len(group), block_shape), group
+        for column, (dtype, block_shape) in enumerate(
+            zip(self.band_dtypes, self.block_shapes)
+        ):
+            groups[(dtype, block_shape)].append(column)
+        for (dtype, block_shape), columns in groups.items():
+            yield dtype.itemsize * len(columns), block_shape, columns
+
+    def read_window(self, columns, window, dataset):
+        return dataset.read(indexes=[self.bands[c] for c in columns], window=window)
 
     def nodata_mask(self, values) -> numpy.ndarray:
         mask = numpy.zeros(values.shape, dtype=bool)
-        for column, band in enumerate(self.bands):
-            nodata = self.nodata[band]
-            if nodata is None:
-                continue
-            dtype = self.band_dtypes[band]
-            if numpy.isnan(nodata):
-                if dtype.kind == "f":
-                    mask[:, column] = numpy.isnan(values[:, column])
-                continue
-            if dtype.kind in "iu" and not (
-                numpy.iinfo(dtype).min <= nodata <= numpy.iinfo(dtype).max
-            ):
-                continue
-            # compare in the band's own dtype: a float32 nodata such as
-            # -3.4e38 is not equal to its float64 approximation
-            mask[:, column] = values[:, column] == numpy.array(nodata, dtype=dtype)
+        for column, (nodata, dtype) in enumerate(zip(self.nodata, self.band_dtypes)):
+            if nodata is not None:
+                mask[:, column] = _equals_nodata(values[:, column], nodata, dtype)
         return mask
 
     def calling_thread_dataset(self):
@@ -430,6 +530,208 @@ class _RasterSource:
             # a path read in the calling thread: only when there is no pool
             self.dataset = rasterio.open(self.reopen_name)
         return self.dataset
+
+
+@dataclass
+class _ArraySource:
+    """What a sampler needs to know to read one array raster
+
+    The array is held as an xarray DataArray with its spatial dimensions
+    last. Its other dimensions are the sample's, each labelled by its
+    coordinate, or by position where it has none.
+    """
+
+    key: str
+    data: xarray.DataArray  # (*dims, y, x)
+    grid: GridDefinition | None
+    width: int
+    height: int
+    dims: tuple[str, ...]
+    coords: dict
+    nodata: float | None
+    block_shape: tuple[int, int]
+
+    @classmethod
+    def describe(cls, raster, key, bands=None):
+        if isinstance(raster, xarray.DataArray):
+            data = raster
+            y_dim, x_dim = spatial_dims(data)
+        else:
+            if raster.ndim < 2:
+                raise ValueError("An array raster needs at least two dimensions")
+            names = [f"dim_{n}" for n in range(raster.ndim - 2)]
+            y_dim, x_dim = "y", "x"
+            data = xarray.DataArray(raster, dims=(*names, y_dim, x_dim))
+        scalar_coords = {}
+        if bands is not None:
+            if "band" not in data.dims:
+                if tuple(bands) != (1,):
+                    raise ValueError(
+                        f"Raster {key!r} has no band dimension to select "
+                        f"bands {list(bands)} from; its dimensions are "
+                        f"{list(data.dims)}"
+                    )
+            else:
+                labels = (
+                    data["band"].values
+                    if "band" in data.coords
+                    else numpy.arange(1, data.sizes["band"] + 1)
+                )
+                selected = _band_selection(labels.tolist(), bands)
+                data = data.isel(band=selected)
+        if "band" in data.dims and data.sizes["band"] == 1:
+            label = data["band"].values[0] if "band" in data.coords else 1
+            scalar_coords["band"] = label
+            data = data.isel(band=0, drop=True)
+        dims = tuple(d for d in data.dims if d not in (y_dim, x_dim))
+        data = data.transpose(*dims, y_dim, x_dim)
+        coords = {
+            dim: (
+                data[dim].values
+                if dim in data.coords
+                else numpy.arange(data.sizes[dim])
+            )
+            for dim in dims
+        }
+        try:
+            grid = GridDefinition.from_xarray(data)
+        except (ValueError, KeyError, AttributeError) as error:
+            logger.debug("Raster %r has no grid: %s", key, error)
+            grid = None
+        return cls(
+            key=key,
+            data=data,
+            grid=grid,
+            width=data.sizes[x_dim],
+            height=data.sizes[y_dim],
+            dims=dims,
+            coords={**coords, **scalar_coords},
+            nodata=_array_nodata(data),
+            block_shape=_array_block_shape(data, y_dim, x_dim),
+        )
+
+    @property
+    def pooled(self) -> bool:
+        # dask computes a window in whichever thread asks, so windows of a
+        # dask array are read in the pool
+        return self.data.chunks is not None
+
+    @property
+    def windowed(self) -> bool:
+        return not self.data.variable._in_memory
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self.data.shape[:-2]
+
+    @property
+    def size(self) -> int:
+        return math.prod(self.shape)
+
+    @property
+    def dtype(self) -> numpy.dtype:
+        return self.data.dtype
+
+    @property
+    def element_dtypes(self) -> list[numpy.dtype]:
+        return [self.data.dtype] * self.size
+
+    def read_cells(self, cell_i, cell_j):
+        values = numpy.asarray(self.data.data)[..., cell_j, cell_i]
+        return values.reshape(self.size, len(cell_i)).T
+
+    def read_groups(self):
+        columns = list(range(self.size))
+        yield self.data.dtype.itemsize * self.size, self.block_shape, columns
+
+    def read_window(self, columns, window, _dataset):
+        y_dim, x_dim = self.data.dims[-2:]
+        selected = self.data.isel(
+            {
+                y_dim: slice(window.row_off, window.row_off + window.height),
+                x_dim: slice(window.col_off, window.col_off + window.width),
+            }
+        )
+        if selected.chunks is not None:
+            # this thread is one of the sampler's readers already: dask's own
+            # thread pool would only compete with it
+            selected = selected.compute(scheduler="synchronous")
+        values = numpy.asarray(selected.values)
+        return values.reshape(self.size, *values.shape[-2:])[columns]
+
+    def nodata_mask(self, values) -> numpy.ndarray:
+        if self.data.dtype.kind == "f":
+            mask = numpy.isnan(values)
+        else:
+            mask = numpy.zeros(values.shape, dtype=bool)
+        if self.nodata is not None:
+            mask |= _equals_nodata(values, self.nodata, self.data.dtype)
+        return mask
+
+    def calling_thread_dataset(self):
+        return None
+
+
+def spatial_dims(data) -> tuple[str, str]:
+    """Names of the row and column dimensions of an xarray raster
+
+    From GeoZarr ``spatial:dimensions``, if present, else as rioxarray
+    finds them.
+    """
+    dims = data.attrs.get("spatial:dimensions")
+    if dims is not None:
+        y_dim, x_dim = dims
+        return y_dim, x_dim
+    try:
+        y_dim, x_dim = data.rio.y_dim, data.rio.x_dim
+    except RioXarrayError as error:
+        raise ValueError(
+            f"Could not find the spatial dimensions of {data.dims}: name them "
+            "x and y, or set spatial:dimensions"
+        ) from error
+    if not x_dim or not y_dim:
+        raise ValueError(f"Could not find the spatial dimensions of {data.dims}")
+    return y_dim, x_dim
+
+
+def _array_nodata(data):
+    """An xarray raster's nodata value, other than NaN, if it declares one"""
+    try:
+        nodata = data.rio.nodata
+    except RioXarrayError:
+        nodata = data.attrs.get("_FillValue")
+    if nodata is None or numpy.isnan(nodata):
+        return None
+    return nodata
+
+
+def _array_block_shape(data, y_dim, x_dim) -> tuple[int, int]:
+    """The blocks an array raster is stored in, as (rows, columns)"""
+    if data.chunks is not None:
+        chunks = dict(zip(data.dims, data.chunks))
+        return chunks[y_dim][0], chunks[x_dim][0]
+    preferred = data.encoding.get("preferred_chunks") or {}
+    if y_dim in preferred and x_dim in preferred:
+        return preferred[y_dim], preferred[x_dim]
+    return LAZY_BLOCK_SHAPE
+
+
+def _equals_nodata(values, nodata, dtype) -> numpy.ndarray:
+    """Which values are a nodata value, compared in the raster's data type"""
+    dtype = numpy.dtype(dtype)
+    if numpy.isnan(nodata):
+        return (
+            numpy.isnan(values)
+            if dtype.kind == "f"
+            else numpy.zeros(values.shape, bool)
+        )
+    if dtype.kind in "iu" and not (
+        numpy.iinfo(dtype).min <= nodata <= numpy.iinfo(dtype).max
+    ):
+        return numpy.zeros(values.shape, bool)
+    # compare in the raster's own dtype: a float32 nodata such as -3.4e38 is
+    # not equal to its float64 approximation
+    return values == numpy.array(nodata, dtype=dtype)
 
 
 def _reopen_name(dataset) -> str | None:
@@ -710,6 +1012,18 @@ def _format_key(row, colnames):
     return raster_key(row.loc["path"])
 
 
+def object_column(values) -> numpy.ndarray:
+    """An object array of the values, which may themselves be arrays
+
+    Left to itself, pandas or numpy would read an array raster in a list as
+    more rows or columns.
+    """
+    column = numpy.empty(len(values), dtype=object)
+    for position, value in enumerate(values):
+        column[position] = value
+    return column
+
+
 def normalise_rasters(rasters) -> pandas.DataFrame:
     """Coerce a raster, a sequence of rasters or a DataFrame to a rasters table
 
@@ -719,10 +1033,13 @@ def normalise_rasters(rasters) -> pandas.DataFrame:
         df = rasters.copy()
         if "path" not in df.columns:
             raise ValueError("Expected rasters DataFrame to have a 'path' column")
-    elif isinstance(rasters, (str, os.PathLike)) or hasattr(rasters, "read"):
-        df = pandas.DataFrame({"path": [rasters]})
+    elif isinstance(
+        rasters,
+        (str, os.PathLike, xarray.DataArray, numpy.ndarray, dask.array.Array),
+    ) or hasattr(rasters, "read"):
+        df = pandas.DataFrame({"path": object_column([rasters])})
     else:
-        df = pandas.DataFrame({"path": list(rasters)})
+        df = pandas.DataFrame({"path": object_column(list(rasters))})
 
     if "key" not in df.columns:
         colnames = sorted(set(df.columns) - {"path", "bands"})

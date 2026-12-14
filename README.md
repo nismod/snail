@@ -61,10 +61,10 @@ The result contains one row per piece of a feature (each feature is split
 wherever it crosses a raster cell boundary), with the input feature
 attributes, a `split_id` numbering each feature's pieces from zero, the
 piece's cell in columns `cell_i_0` and `cell_j_0` (-1 outside the raster), and
-one column of raster values per band. Values from a single-band raster are attributed under the raster
-filename stem (e.g. `gridded_data`) or the name given as `column`; values from
-a multi-band raster are attributed under `"{column}_band_{n}"` for each band
-`n`, or select bands with `bands`:
+the raster's values. Values from a single-band raster, or a single band
+selected with `bands`, are attributed under the raster filename stem (e.g.
+`gridded_data`) or the name given as `column`; values from several bands are
+attributed under `"{column}_band_{n}"` for each band `n`:
 
 ```python
 >>> splits = snail.overlay_raster(
@@ -76,15 +76,25 @@ Index([..., 'split_id', 'cell_i_0', 'cell_j_0', 'depth_band_1', 'depth_band_2'],
 
 If the features and raster are in different coordinate reference systems, the
 features are implicitly reprojected to the raster CRS for splitting and value
-lookup, then returned in their original CRS. Rasters can be given as file
-paths or open rasterio datasets. File-backed rasters are read through bounded
-windows, in several threads; set `max_raster_memory_mb` to tune the total
-size of the read buffers across threads (256 MiB by default), and `threads`
-to tune the number of threads. Cells holding a band's nodata value are
+lookup, then returned in their original CRS.
+
+Multi-part features are split part by part, and every piece keeps its feature's
+row: the parts of a MultiLineString are not merged first, even where they join.
+
+Rasters can be given as file paths, open rasterio datasets or xarray
+DataArrays (in memory, or lazily loaded from Zarr or NetCDF, with or without
+dask).
+
+A DataArray's grid is read from GeoZarr `spatial:` and `proj:` attributes if it
+has them, or else from its x and y coordinates and CRS, and its other dimensions
+are kept: a flood depth DataArray with `rp` and `epoch` dimensions is attributed
+in a column for each pair, such as `depth_rp_100_epoch_2050`.
+
+Rasters are read through bounded windows on their own blocks or chunks, in
+several threads; set `max_raster_memory_mb` to tune the total size of the read
+buffers across threads (256 MiB by default), and `threads` to tune the number of
+threads. Cells holding a raster's nodata value (or NaN, in a DataArray) are
 attributed as null (NaN in a GeoDataFrame) unless you pass `nodata="keep"`.
-NumPy, xarray and Dask inputs retain their
-existing array indexing behavior, so their memory use is governed by how the
-caller materializes or chunks them.
 
 `snail.overlay_rasters` intersects all features with all rasters in one call,
 splitting on each distinct grid and attributing one column per raster band.
@@ -155,10 +165,10 @@ Shapefile, GeoJSON, GeoParquet...), and the output format is picked from the
 output file extension (`.parquet` or `.geoparquet` for GeoParquet). Pick a
 layer from a multi-layer file with `--layer NAME`, or split every layer with
 `--all-layers` (writing each to a layer of a GeoPackage output). Attributed
-values from a single-band raster are stored in a column named by `--column`
-(default: raster filename stem); a multi-band raster attributes one column
-per band, named `"{column}_band_{n}"`, with bands selected by e.g. `--band 1 2`
-(default: all bands).
+values from a single-band raster, or a single band selected with e.g. `--band
+1`, are stored in a column named by `--column` (default: raster filename stem);
+several bands give one column per band, named `"{column}_band_{n}"`, with bands
+selected by e.g. `--band 1 2` (default: all bands).
 
 Split multiple vector feature files along the grids defined by multiple raster
 files, attributing all raster values:

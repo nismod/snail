@@ -1,19 +1,24 @@
+import dask.array as da
 import geopandas as gpd
 import numpy as np
 import pytest
 import rasterio
+import rioxarray  # noqa: F401  # registers the .rio accessor
+import xarray as xr
 from rasterio._env import get_gdal_config
 from rasterio.io import MemoryFile
 from rasterio.transform import from_origin
 from shapely.geometry import Point
 
 import snail.sampling
+from snail.intersection import GridDefinition
 from snail.overlay import overlay_raster
 from snail.sampling import (
     GDAL_CACHE_MB,
     RasterSampler,
     Sample,
     default_threads,
+    flat_names,
     sample_cells,
 )
 
@@ -66,12 +71,13 @@ def test_sample_matches_direct_reads_with_duplicates_and_invalid_cells(
     sample = sample_cells(path, i, j, threads=threads)
 
     inside = (i >= 0) & (i < 300) & (j >= 0) & (j < 200)
-    assert sample.values.shape == (3_000, 1)
-    assert sample.dims == ("band",)
-    assert sample.coords["band"].tolist() == [1]
-    np.testing.assert_array_equal(sample.values.mask[:, 0], ~inside)
+    # a single band is a scalar, labelled with its band number
+    assert sample.values.shape == (3_000,)
+    assert sample.dims == ()
+    assert sample.coords == {"band": 1}
+    np.testing.assert_array_equal(sample.values.mask, ~inside)
     np.testing.assert_array_equal(
-        sample.values.data[inside, 0], data[j[inside], i[inside]]
+        sample.values.data[inside], data[j[inside], i[inside]]
     )
 
 
@@ -110,8 +116,8 @@ def test_sampler_reads_several_rasters_and_bands(
 def test_sampler_selects_bands(two_band_raster):
     path, data = two_band_raster
     sample = sample_cells(path, [1], [2], bands=[2])
-    assert sample.coords["band"].tolist() == [2]
-    assert sample.values.tolist() == [[data[1, 2, 1]]]
+    assert sample.coords == {"band": 2}
+    assert sample.values.tolist() == [data[1, 2, 1]]
 
 
 def test_sampler_rejects_rasters_on_different_grids(grid_raster, two_band_raster):
@@ -136,7 +142,7 @@ def test_nodata_is_masked_unless_kept(tmp_path, dtype, nodata):
     nulled = sample_cells(path, i, j)
     kept = sample_cells(path, i, j, nodata="keep")
 
-    assert nulled.values.mask[:, 0].tolist() == [False, True, False]
+    assert nulled.values.mask.tolist() == [False, True, False]
     assert not kept.values.mask.any()
     assert kept.values.dtype == np.dtype(dtype)
 
@@ -181,7 +187,7 @@ def test_open_dataset_is_reopened_in_reader_threads(grid_raster):
         assert sampler.sources[0].reopen_name == str(path)
         values = sampler.sample([1, 2], [3, 4])[sampler.keys[0]].values
         assert sampler._opened  # read through datasets opened by the threads
-    assert values[:, 0].tolist() == [data[3, 1], data[4, 2]]
+    assert values.tolist() == [data[3, 1], data[4, 2]]
 
 
 def test_in_memory_dataset_is_read_in_calling_thread():
@@ -201,7 +207,7 @@ def test_in_memory_dataset_is_read_in_calling_thread():
             assert sampler.sources[0].reopen_name is None
             values = sampler.sample([1, 3], [0, 2])[sampler.keys[0]].values
             assert not sampler._opened
-    assert values[:, 0].tolist() == [1, 11]
+    assert values.tolist() == [1, 11]
 
 
 def test_gdal_cache_is_limited_while_sampling_and_restored(grid_raster, monkeypatch):
@@ -247,3 +253,148 @@ def test_default_threads_is_between_one_and_four():
 def test_sampler_validates_options(grid_raster, kwargs, message):
     with pytest.raises(ValueError, match=message):
         RasterSampler(grid_raster[0], **kwargs)
+
+
+def _cube():
+    """A raster with return period and epoch dimensions, on a 3 x 4 grid"""
+    values = np.arange(2 * 3 * 3 * 4, dtype=np.float32).reshape(2, 3, 3, 4)
+    return xr.DataArray(
+        values,
+        dims=("epoch", "rp", "y", "x"),
+        coords={
+            "epoch": [2030, 2050],
+            "rp": [10, 100, 1000],
+            "y": 2.5 - np.arange(3),
+            "x": 0.5 + np.arange(4),
+        },
+        name="depth",
+    ).rio.write_crs("EPSG:4326")
+
+
+@pytest.mark.parametrize("backing", ["memory", "dask", "lazy"])
+def test_array_raster_keeps_its_labelled_dimensions(backing, tmp_path):
+    cube = _cube()
+    if backing == "dask":
+        cube = cube.chunk({"y": 2, "x": 2})
+    elif backing == "lazy":
+        cube.to_dataset().to_zarr(tmp_path / "cube.zarr", consolidated=False)
+        cube = xr.open_zarr(tmp_path / "cube.zarr", chunks=None, consolidated=False)[
+            "depth"
+        ]
+    i, j = np.array([0, 3, 2, 9]), np.array([0, 2, 1, 0])
+
+    sample = sample_cells(cube, i, j, threads=2)
+
+    assert sample.dims == ("epoch", "rp")
+    assert sample.coords["epoch"].tolist() == [2030, 2050]
+    assert sample.coords["rp"].tolist() == [10, 100, 1000]
+    expected = cube.values[:, :, j[:3], i[:3]].transpose(2, 0, 1)
+    np.testing.assert_array_equal(sample.values[:3], expected)
+    assert sample.values.mask[3].all()  # outside the grid
+
+
+def test_array_raster_without_a_grid_can_still_be_sampled():
+    values = np.arange(12).reshape(3, 4)
+
+    with RasterSampler(values) as sampler:
+        assert sampler.grid is None
+        sample = sampler.sample([1, 3], [0, 2])[sampler.keys[0]]
+
+    assert sample.values.tolist() == [1, 11]
+    assert sample.values.dtype == values.dtype
+
+
+def test_dask_array_raster_is_read_by_window():
+    values = da.from_array(np.arange(2 * 6 * 6).reshape(2, 6, 6), chunks=(2, 3, 3))
+
+    sample = sample_cells(values, [5, 0], [5, 0], threads=2)
+
+    assert sample.dims == ("dim_0",)
+    assert sample.values.tolist() == [[35, 71], [0, 36]]
+
+
+def test_array_raster_masks_nan_and_its_nodata_value():
+    cube = _cube().isel(epoch=0, rp=0).astype(np.float32)
+    cube[0, 0] = np.nan
+    cube[0, 1] = -1
+    cube = cube.rio.write_nodata(-1)
+
+    nulled = sample_cells(cube, [0, 1, 2], [0, 0, 0])
+    kept = sample_cells(cube, [0, 1, 2], [0, 0, 0], nodata="keep")
+
+    assert nulled.values.mask.tolist() == [True, True, False]
+    assert kept.values.mask.tolist() == [False, False, False]
+
+
+def test_bands_select_along_the_band_dimension():
+    cube = _cube().isel(epoch=0).rename(rp="band")
+
+    both = sample_cells(cube, [1], [1], bands=[1000, 10])
+    one = sample_cells(cube, [1], [1], bands=[100])
+
+    assert both.dims == ("band",)
+    assert both.coords["band"].tolist() == [1000, 10]
+    assert one.dims == ()
+    assert one.coords == {"band": 100}
+    assert one.values.tolist() == [cube.sel(band=100).values[1, 1]]
+    with pytest.raises(ValueError, match="does not contain band"):
+        sample_cells(cube, [1], [1], bands=[5])
+
+
+def test_bands_need_a_band_dimension():
+    with pytest.raises(ValueError, match="no band dimension"):
+        sample_cells(_cube(), [0], [0], bands=[2])
+
+
+def test_array_raster_grid_matches_its_coordinates():
+    with RasterSampler(_cube()) as sampler:
+        assert sampler.grid.width == 4 and sampler.grid.height == 3
+        assert tuple(sampler.grid.transform) == (1, 0, 0, 0, -1, 3)
+
+
+def test_grid_from_geozarr_attributes():
+    cube = _cube().drop_vars(["x", "y", "spatial_ref"])
+    cube.attrs = {
+        "spatial:dimensions": ["y", "x"],
+        "spatial:shape": [3, 4],
+        "spatial:transform": [1, 0, 0, 0, -1, 3],
+        "proj:code": "EPSG:4326",
+    }
+
+    grid = GridDefinition.from_xarray(cube)
+
+    assert (grid.width, grid.height) == (4, 3)
+    assert grid.transform == (1, 0, 0, 0, -1, 3)
+    assert grid.crs == "EPSG:4326"
+    assert sample_cells(cube, [3], [2]).values.shape == (1, 2, 3)
+
+
+def test_flat_names_label_each_element():
+    coords = {
+        "rp": np.array([10, 100]),
+        "when": np.array(["2030-01-01", "2050-06-01T12:00"], dtype="datetime64[m]"),
+        "scenario": np.array(["ssp1 2.6", "1.5"]),
+        "fraction": np.array([0.1, 2.0]),
+    }
+
+    assert flat_names("depth", (), {}) == ["depth"]
+    assert flat_names("depth", ("rp",), coords) == ["depth_rp_10", "depth_rp_100"]
+    assert flat_names("x", ("when",), coords) == [
+        "x_when_2030-01-01",
+        "x_when_2050-06-01T12:00:00",
+    ]
+    assert flat_names("x", ("scenario", "fraction"), coords) == [
+        "x_scenario_ssp1-2.6_fraction_0.1",
+        "x_scenario_ssp1-2.6_fraction_2",
+        "x_scenario_1.5_fraction_0.1",
+        "x_scenario_1.5_fraction_2",
+    ]
+
+
+def test_overlay_attributes_each_element_of_an_array_raster():
+    points = gpd.GeoDataFrame(geometry=[Point(1.5, 1.5)], crs="EPSG:4326")
+
+    result = overlay_raster(points, _cube())
+
+    assert "depth_epoch_2050_rp_1000" in result.columns
+    assert result["depth_epoch_2050_rp_1000"].item() == _cube().values[1, 2, 1, 1]

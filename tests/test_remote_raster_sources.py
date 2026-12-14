@@ -84,7 +84,7 @@ def test_large_geotiff_source_matches_direct_window_reads():
 
     actual = overlay_raster(features, source, bands=[band], column="sampled")
     assert len(actual) == len(points)
-    assert {"index_i", "index_j", "sampled"}.issubset(actual.columns)
+    assert {"cell_i_0", "cell_j_0", "sampled"}.issubset(actual.columns)
     _assert_values_match(actual["sampled"], expected)
 
 
@@ -181,7 +181,7 @@ def test_large_zarr_source_matches_direct_cell_values():
         )
         actual = overlay_raster(features, data, bands=[bands[0]], column="sampled")
         assert len(actual) == len(points)
-        assert {"index_i", "index_j", "sampled"}.issubset(actual.columns)
+        assert {"cell_i_0", "cell_j_0", "sampled"}.issubset(actual.columns)
         _assert_values_match(actual["sampled"], expected)
     finally:
         try:

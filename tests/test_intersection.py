@@ -4,12 +4,10 @@ import random
 
 import geopandas as gpd
 import numpy as np
-import pandas as pd
 import pytest
 import shapely
 from hilbertcurve.hilbertcurve import HilbertCurve
 from numpy.testing import assert_array_equal
-from pandas.testing import assert_series_equal
 from rasterio.crs import CRS
 from shapely import box
 from shapely.geometry import LineString, Point, Polygon
@@ -19,10 +17,6 @@ from snail.core.intersections import split_linestring as core_split_linestring
 from snail.intersection import (
     GridDefinition,
     aggregate_values_to_grid,
-    apply_indices,
-    cell_indices,
-    get_indices,
-    get_raster_values_for_splits,
     split_geometries,
     split_linestrings,
     split_polygons,
@@ -305,60 +299,6 @@ class TestSnailIntersections:
         assert actual.geometry.area.sum() == pytest.approx(polygon_with_hole.area)
 
 
-def _make_sample_splits():
-    return pd.DataFrame(
-        {
-            "index_i": [0, 1, 2, -1],
-            "index_j": [0, 0, 1, -1],
-        }
-    )
-
-
-def _expected_series(index):
-    return pd.Series(
-        [100.0, 101.0, 202.0, np.nan],
-        index=index,
-        dtype=float,
-    )
-
-
-def test_get_raster_values_for_splits_numpy_handles_invalid_indices():
-    splits = _make_sample_splits()
-    raster = np.array([[100, 101, 102], [200, 201, 202]], dtype=float)
-    result = get_raster_values_for_splits(splits, raster)
-    assert_series_equal(result, _expected_series(splits.index), check_dtype=False)
-
-
-def test_get_raster_values_preserves_dtype_when_all_indices_are_valid():
-    splits = pd.DataFrame({"index_i": [0, 1], "index_j": [0, 0]})
-    raster = np.array([[5, 6]], dtype=np.uint8)
-    result = get_raster_values_for_splits(splits, raster)
-    assert result.dtype == raster.dtype
-    assert_array_equal(result, [5, 6])
-
-
-def test_get_raster_values_for_splits_supports_xarray():
-    xr = pytest.importorskip("xarray")
-    splits = _make_sample_splits()
-    raster = xr.DataArray(
-        np.array([[100, 101, 102], [200, 201, 202]], dtype=float),
-        dims=("y", "x"),
-    )
-    result = get_raster_values_for_splits(splits, raster)
-    assert_series_equal(result, _expected_series(splits.index), check_dtype=False)
-
-
-def test_get_raster_values_for_splits_supports_dask():
-    da = pytest.importorskip("dask.array")
-    splits = _make_sample_splits()
-    raster = da.from_array(
-        np.array([[100, 101, 102], [200, 201, 202]], dtype=float),
-        chunks=(1, 2),
-    )
-    result = get_raster_values_for_splits(splits, raster)
-    assert_series_equal(result, _expected_series(splits.index), check_dtype=False)
-
-
 def test_split_linestrings_outside_grid_returns_geometry(grid):
     outside = gpd.GeoDataFrame(
         {"id": [1]}, geometry=[LineString([(5.0, 0.5), (16.0, 1.5)])]
@@ -367,10 +307,9 @@ def test_split_linestrings_outside_grid_returns_geometry(grid):
     splits = split_linestrings(outside, grid, bounded=True)
     assert len(splits) == 1
     assert splits.geometry.iloc[0].equals(outside.geometry.iloc[0])
-    with_indices = apply_indices(splits, grid)
-    assert (with_indices["index_i"] == -1).all()
-    assert (with_indices["index_j"] == -1).all()
 
+    assert (splits["cell_i"] == -1).all()
+    assert (splits["cell_j"] == -1).all()
     # default behaviour would split even outside grid bounds
     splits = split_linestrings(outside, grid, bounded=False)
     assert len(splits) > 1
@@ -388,11 +327,10 @@ def test_split_linestrings_partial_overlap(grid):
         [(1.0, 0.5), (1.5, 0.5)],
     ]
     assert coords == expected_coords
-    with_indices = apply_indices(splits, grid)
     assert list(
         zip(
-            with_indices["index_i"].to_list(),
-            with_indices["index_j"].to_list(),
+            splits["cell_i"].to_list(),
+            splits["cell_j"].to_list(),
         )
     ) == [(-1, -1), (0, 0), (1, 0)]
 
@@ -423,11 +361,10 @@ def test_split_linestrings_partial_overlap_reversed(grid):
         [(0.0, 0.5), (-2.0, 0.5)],
     ]
     assert coords == expected_coords
-    with_indices = apply_indices(splits, grid)
     assert list(
         zip(
-            with_indices["index_i"].to_list(),
-            with_indices["index_j"].to_list(),
+            splits["cell_i"].to_list(),
+            splits["cell_j"].to_list(),
         )
     ) == [(1, 0), (0, 0), (-1, -1)]
 
@@ -691,74 +628,3 @@ def test_split_linestrings_random():
     bounds = splits.geometry.bounds
     assert ((bounds.maxx - bounds.minx) <= 1 + 1e-9).all()
     assert ((bounds.maxy - bounds.miny) <= 1 + 1e-9).all()
-
-
-@pytest.mark.parametrize(
-    "transform",
-    [
-        (1.0, 0.0, 0.0, 0.0, 1.0, 0.0),
-        # north-up, like most GeoTIFFs: negative row height
-        (0.5, 0.0, -10.0, 0.0, -0.25, 7.0),
-        # one-arcsecond continental grid, as in jba-flood-events
-        (1 / 3600, 0.0, -18.0, 0.0, -1 / 3600, 38.0),
-        # sheared
-        (1.0, 0.2, 3.0, 0.1, -1.0, 9.0),
-    ],
-)
-def test_cell_indices_match_per_geometry_get_indices(transform):
-    """The vectorised lookup gives the same cells as the C++ get_cell_indices."""
-    grid = GridDefinition(None, 40, 30, transform)
-    rng = np.random.default_rng(1)
-    corners = np.array(
-        [
-            [
-                transform[2] + transform[0] * c + transform[1] * r,
-                transform[5] + transform[3] * c + transform[4] * r,
-            ]
-            for c, r in [(0, 0), (40, 30)]
-        ]
-    )
-    lo, hi = corners.min(axis=0), corners.max(axis=0)
-    span = hi - lo
-    points = rng.uniform(lo - 0.1 * span, hi + 0.1 * span, (2_000, 2))
-    geoms = list(shapely.points(points)) + list(
-        shapely.linestrings(np.stack([points[:-1], points[1:]], axis=1))
-    )
-    # points exactly on cell corners and edges
-    for c in range(0, 41, 5):
-        for r in range(0, 31, 5):
-            geoms.append(
-                Point(
-                    transform[2] + transform[0] * c + transform[1] * r,
-                    transform[5] + transform[3] * c + transform[4] * r,
-                )
-            )
-    expected = np.array([get_indices(g, grid).to_list() for g in geoms])
-
-    i, j = cell_indices(geoms, grid)
-
-    assert_array_equal(np.column_stack([i, j]), expected)
-
-
-def test_cell_indices_of_empty_and_missing_geometries():
-    grid = GridDefinition(None, 4, 4, (1.0, 0.0, 0.0, 0.0, 1.0, 0.0))
-    i, j = cell_indices([Point(0.5, 0.5), LineString(), None], grid)
-    assert i.tolist() == [0, -1, -1]
-    assert j.tolist() == [0, -1, -1]
-
-
-def test_apply_indices_keeps_attributes_index_and_crs():
-    grid = GridDefinition(None, 4, 4, (1.0, 0.0, 0.0, 0.0, 1.0, 0.0))
-    features = gpd.GeoDataFrame(
-        {"name": ["a", "b"]},
-        geometry=[Point(0.5, 0.5), Point(3.5, 2.5)],
-        index=[10, 20],
-        crs="EPSG:4326",
-    )
-    indexed = apply_indices(features, grid)
-    assert indexed.index.tolist() == [10, 20]
-    assert indexed.crs == features.crs
-    assert indexed[["name", "index_i", "index_j"]].values.tolist() == [
-        ["a", 0, 0],
-        ["b", 3, 2],
-    ]

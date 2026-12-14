@@ -68,7 +68,7 @@ def test_materialized_overlay_accepts_point_geodataframe(two_band_raster):
 
     result = overlay_raster(points, two_band_raster, bands=[1], column="sampled")
 
-    assert result["sampled_band_1"].tolist() == [0.0]
+    assert result["sampled"].tolist() == [0.0]
 
 
 def test_point_splitter_output_without_geoarrow_metadata():
