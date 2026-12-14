@@ -103,13 +103,14 @@ def test_reader_has_path_and_open_dataset_parity(two_band_raster):
         assert_series_equal(from_path[band], from_dataset[band])
 
 
-def test_reader_uses_one_tight_window_when_extent_fits_budget():
+def test_reader_reads_whole_native_blocks():
+    # windows are made of GDAL native blocks
     raster = RecordingRaster()
     splits = pd.DataFrame({"index_i": [10, 30], "index_j": [20, 40]})
 
     read_raster_values_for_splits(splits, raster, [1, 2], max_raster_memory_mb=1)
 
-    assert raster.windows == [Window(10, 20, 21, 21)]
+    assert raster.windows == [Window(0, 0, 256, 256)]
 
 
 def test_reader_only_reads_occupied_blocks_with_bounded_buffers():
@@ -304,14 +305,15 @@ def test_reader_reads_only_occupied_blocks_when_tight_window_is_sparse():
     ]
 
 
-def test_reader_keeps_tight_window_when_most_spanned_blocks_are_occupied():
+def test_reader_merges_occupied_blocks_into_rectangles():
     raster = RecordingRaster()
-    # splits in 3 of the 4 blocks spanned by the tight window
+    # splits in 3 of the 4 blocks of the top-left corner: a run of two blocks
+    # in the first block row, then one block below, not the empty fourth one
     splits = pd.DataFrame({"index_i": [10, 300, 10], "index_j": [10, 10, 300]})
 
     read_raster_values_for_splits(splits, raster, [1], max_raster_memory_mb=64)
 
-    assert raster.windows == [Window(10, 10, 291, 291)]
+    assert raster.windows == [Window(0, 0, 512, 256), Window(0, 256, 256, 256)]
 
 
 @pytest.fixture

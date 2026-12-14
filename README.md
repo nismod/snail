@@ -77,8 +77,11 @@ If the features and raster are in different coordinate reference systems, the
 features are implicitly reprojected to the raster CRS for splitting and value
 lookup, then returned in their original CRS. Rasters can be given as file
 paths or open rasterio datasets. File-backed rasters are read through bounded
-windows by default; set `max_raster_memory_mb` to tune the application-level
-read buffer (256 MiB by default). NumPy, xarray and Dask inputs retain their
+windows, in several threads; set `max_raster_memory_mb` to tune the total
+size of the read buffers across threads (256 MiB by default), and `threads`
+to tune the number of threads. Cells holding a band's nodata value are
+attributed as null (NaN in a GeoDataFrame) unless you pass `nodata="keep"`.
+NumPy, xarray and Dask inputs retain their
 existing array indexing behavior, so their memory use is governed by how the
 caller materializes or chunks them.
 
@@ -130,8 +133,10 @@ snail split \
 ```
 
 Raster files are attributed through bounded rasterio windows. The memory limit
-applies to each application-managed read buffer across all selected bands; it
-does not limit GDAL's internal cache, vector splitting, or the final output.
+applies to all the read buffers held at once, across threads and selected
+bands. It does not cover vector splitting or the final output, or GDAL's block
+cache, which snail holds to 256 MiB while reading unless you set
+`GDAL_CACHEMAX`.
 The command-line workflows also stream vector features, split pieces and output
 in Arrow batches; use `--batch-size` to tune the number of rows targeted in each
 batch. A single feature and all of its pieces stay together, so one unusually
@@ -184,11 +189,11 @@ Optional columns in the rasters CSV:
   metadata columns (e.g. a `hazard` column with value `flood` gives key
   `hazard:flood`), falling back to the raster path.
 
-Use `--max-raster-memory-mb` with `snail process` to tune each raster read
-buffer (the default is 256 MiB), and `--batch-size` to tune streamed feature
-and split batches (the default is 65,536 rows).
-Use `--threads` to read raster windows in several threads (the default is
-1); each thread holds at most one read buffer.
+Use `--max-raster-memory-mb` with `snail process` to tune the total size of
+the raster read buffers (the default is 256 MiB), and `--batch-size` to tune
+streamed feature and split batches (the default is 65,536 rows). Use
+`--threads` to set how many threads read raster windows (the default is half
+the CPUs, between 1 and 4).
 
 ### Transform
 

@@ -9,10 +9,12 @@ SNAIL_TEST_REMOTE_RASTER environment variable is set:
 import asyncio
 import os
 
+import gcsfs
 import geopandas
 import numpy
 import pytest
 import rasterio
+import xarray
 from rasterio.transform import xy
 from shapely.geometry import Point
 
@@ -87,9 +89,6 @@ def test_large_geotiff_source_matches_direct_window_reads():
 
 
 def _open_gcs_zarr_dataarray(source, variable):
-    import gcsfs
-    import xarray
-
     # Run through an explicit filesystem that we can close properly
     filesystem = gcsfs.GCSFileSystem(
         token="anon",

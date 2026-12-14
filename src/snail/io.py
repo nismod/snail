@@ -1,4 +1,3 @@
-import importlib.util
 import json
 import logging
 from contextlib import contextmanager
@@ -11,6 +10,8 @@ import numpy
 import pandas
 import pyarrow
 import pyarrow.parquet
+import pyogrio
+import pyproj
 import rasterio
 
 from snail.intersection import (
@@ -128,14 +129,10 @@ def read_features(path, layer=None):
     if Path(path).suffix in (".parquet", ".geoparquet"):
         features = geopandas.read_parquet(path)
     else:
-        if importlib.util.find_spec("pyogrio"):
-            engine = "pyogrio"
-        else:
-            engine = "fiona"
         if layer is not None:
-            features = geopandas.read_file(path, layer=layer, engine=engine)
+            features = geopandas.read_file(path, layer=layer, engine="pyogrio")
         else:
-            features = geopandas.read_file(path, engine=engine)
+            features = geopandas.read_file(path, engine="pyogrio")
 
     return features[~features.geometry.isna()]
 
@@ -175,8 +172,6 @@ def open_feature_batches(path, layer=None, batch_size: int = 65_536):
             parquet.iter_batches(batch_size=batch_size),
         )
         return
-
-    import pyogrio
 
     with pyogrio.open_arrow(
         path, layer=layer, batch_size=batch_size, use_pyarrow=True
@@ -224,9 +219,6 @@ def write_feature_batches(reader, path, layer=None):
                 )
         return
 
-    import pyogrio
-    import pyproj
-
     geometry = geometry_field(reader.schema)
     crs = arrow_crs(reader.schema)
     crs_wkt = None if crs is None else pyproj.CRS.from_user_input(crs).to_wkt()
@@ -242,14 +234,7 @@ def write_feature_batches(reader, path, layer=None):
 
 def read_layer_names(path) -> list[str]:
     """List the layer names in a vector file"""
-    if importlib.util.find_spec("pyogrio"):
-        import pyogrio
-
-        return [name for name, _geometry_type in pyogrio.list_layers(path)]
-    else:
-        import fiona
-
-        return fiona.listlayers(path)
+    return [name for name, _geometry_type in pyogrio.list_layers(path)]
 
 
 def write_features(features: geopandas.GeoDataFrame, path, layer=None):

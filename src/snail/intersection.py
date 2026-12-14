@@ -1,11 +1,8 @@
 import logging
 import math
 import os
-from collections import defaultdict
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from itertools import pairwise
 from typing import Union
 
 import dask.array
@@ -597,349 +594,49 @@ def read_raster_values_for_splits(
     bands,
     index_i: str = "index_i",
     index_j: str = "index_j",
-    max_raster_memory_mb: int = 256,
-    threads: int = 1,
+    max_raster_memory_mb: float = 256,
+    threads: int | None = None,
+    nodata: str = "null",
 ) -> dict[int, pandas.Series]:
-    """Read selected raster bands through bounded rasterio windows.
+    """Read raster bands at the cells of split features
 
-    This is the file-backed counterpart to :func:`get_raster_values_for_splits`.
-    The raster is opened once and all requested bands are read together in each
-    window.  Invalid cells are left as NaN and duplicate split rows retain their
-    original order and labels. Index columns use whole-raster coordinates and
-    must contain integer values; positive and negative out-of-bounds indices are
-    treated as invalid.
+    Returns a Series for each band, aligned with ``splits``. Cells outside the
+    raster, and cells holding the band's nodata value (unless
+    ``nodata="keep"``), are NaN. Index columns use whole-raster coordinates
+    and must contain integer values.
 
-    With ``threads`` > 1 and ``raster`` given as a path, windows are read
-    concurrently, each worker thread with its own open dataset (rasterio
-    datasets must not be shared between threads). GDAL releases the GIL while
-    it reads and decompresses, so this scales with the number of windows
-    until storage is the limit. Each thread holds at most one window, so peak
-    buffer memory is up to ``threads * max_raster_memory_mb``. An open dataset
-    is always read from the calling thread.
+    This wraps :class:`snail.sampling.RasterSampler`, which is the better
+    choice when reading many batches: it keeps its datasets and threads open
+    between them.
     """
-    if max_raster_memory_mb <= 0:
-        raise ValueError("max_raster_memory_mb must be positive")
-    if threads < 1:
-        raise ValueError("threads must be at least 1")
+    from snail.sampling import RasterSampler, _integer_indices
+
     bands = tuple(dict.fromkeys(int(b) for b in bands))
     if not bands:
         return {}
-    opener = rasterio.open(raster) if isinstance(raster, (str, os.PathLike)) else None
-    dataset = opener or raster
-    try:
-        invalid_bands = [band for band in bands if band not in dataset.indexes]
-        if invalid_bands:
-            raise ValueError(f"Raster does not contain band(s) {invalid_bands}")
-        ii, finite_i = _integer_indices(splits[index_i], index_i)
-        jj, finite_j = _integer_indices(splits[index_j], index_j)
-        valid = (
-            finite_i
-            & finite_j
-            & (ii >= 0)
-            & (jj >= 0)
-            & (ii < dataset.width)
-            & (jj < dataset.height)
-        )
-        positions = numpy.flatnonzero(valid)
-        result_values = {
-            band: numpy.empty(len(positions), dtype=dataset.dtypes[band - 1])
-            for band in bands
-        }
-        if not len(positions):
-            return {
-                band: _build_series(splits.index, positions, values)
-                for band, values in result_values.items()
-            }
-        budget = int(max_raster_memory_mb * 1024 * 1024)
-        row_to_value = numpy.full(len(splits), -1, dtype=int)
-        row_to_value[positions] = numpy.arange(len(positions))
-
-        # Rasterio cannot read bands with different dtypes in one call, and
-        # bands with different native block layouts need different window
-        # plans for efficient I/O. Read compatible bands together.
-        band_groups = defaultdict(list)
-        for band in bands:
-            key = (dataset.dtypes[band - 1], dataset.block_shapes[band - 1])
-            band_groups[key].append(band)
-
-        for (dtype, (block_h, block_w)), group in band_groups.items():
-            bytes_per_pixel = numpy.dtype(dtype).itemsize * len(group)
-            max_pixels = budget // bytes_per_pixel
-            if max_pixels < 1:
-                raise ValueError(
-                    "max_raster_memory_mb is too small to read one pixel "
-                    "across the requested bands"
-                )
-            plan = list(
-                _plan_raster_windows(
-                    ii,
-                    jj,
-                    positions,
-                    dataset.width,
-                    dataset.height,
-                    block_h,
-                    block_w,
-                    max_pixels,
-                )
-            )
-
-            def read_windows(source, windows, group=group):
-                # windows serve disjoint split positions, so workers will not
-                # write the same element of result_values
-                for window, window_positions in windows:
-                    data = source.read(indexes=group, window=window)
-                    r0, c0 = int(window.row_off), int(window.col_off)
-                    value_positions = row_to_value[window_positions]
-                    for k, band in enumerate(group):
-                        result_values[band][value_positions] = data[
-                            k,
-                            jj[window_positions] - r0,
-                            ii[window_positions] - c0,
-                        ]
-
-            workers = min(threads, len(plan)) if opener is not None else 1
-            if workers <= 1:
-                read_windows(dataset, plan)
-            else:
-
-                def read_part(part):
-                    with rasterio.open(raster) as source:
-                        read_windows(source, part)
-
-                with ThreadPoolExecutor(workers) as pool:
-                    # list() re-raises the first worker exception, if any
-                    list(
-                        pool.map(read_part, [plan[k::workers] for k in range(workers)])
-                    )
-        return {
-            band: _build_series(splits.index, positions, values)
-            for band, values in result_values.items()
-        }
-    finally:
-        if opener is not None:
-            opener.close()
-
-
-def _integer_indices(values: pandas.Series, name: str):
-    """Return integer indices and a mask of finite input values."""
-    try:
-        numeric = values.to_numpy(dtype="float64", na_value=numpy.nan)
-    except (TypeError, ValueError) as error:
-        raise ValueError(f"{name} must contain numeric integer indices") from error
-    finite = numpy.isfinite(numeric)
-    if numpy.any(numeric[finite] != numpy.floor(numeric[finite])):
-        raise ValueError(f"{name} must contain integer indices")
-    indices = numpy.zeros(len(numeric), dtype=numpy.int64)
-    indices[finite] = numeric[finite].astype(numpy.int64)
-    return indices, finite
-
-
-@dataclass
-class _BlockRectangle:
-    first_row: int
-    last_row: int
-    first_column: int
-    last_column: int
-    position_chunks: list[numpy.ndarray]
-
-
-def _group_positions(row_keys, column_keys, positions):
-    """Group positions by a pair of integer raster tile keys."""
-    order = numpy.lexsort((column_keys, row_keys))
-    ordered_rows = row_keys[order]
-    ordered_columns = column_keys[order]
-    ordered_positions = positions[order]
-    changes = (
-        numpy.flatnonzero(
-            (ordered_rows[1:] != ordered_rows[:-1])
-            | (ordered_columns[1:] != ordered_columns[:-1])
-        )
-        + 1
-    )
-    boundaries = numpy.concatenate(([0], changes, [len(order)]))
-    return {
-        (int(ordered_rows[start]), int(ordered_columns[start])): ordered_positions[
-            start:end
-        ]
-        for start, end in pairwise(boundaries)
-    }
-
-
-def _plan_raster_windows(
-    ii,
-    jj,
-    positions,
-    raster_width,
-    raster_height,
-    block_height,
-    block_width,
-    max_pixels,
-):
-    """Plan bounded windows and the split positions served by each window.
-
-    One tight window over all positions is used when it fits the budget and
-    at least half of the native blocks it spans hold a position. Otherwise
-    only occupied blocks are read, coalesced into budget-capped rectangles.
-    """
-    min_i, max_i = int(ii[positions].min()), int(ii[positions].max())
-    min_j, max_j = int(jj[positions].min()), int(jj[positions].max())
-    tight_window = rasterio.windows.Window(
-        min_i, min_j, max_i - min_i + 1, max_j - min_j + 1
-    )
-    # Why the density test: a batch of split features usually covers a compact
-    # area (features are spatially sorted), so its tight window often fits the
-    # budget, yet most of it can be empty. Reading the whole window then means
-    # decompressing many blocks that no split needs.
-    spanned_blocks = (max_j // block_height - min_j // block_height + 1) * (
-        max_i // block_width - min_i // block_width + 1
-    )
-    occupied_blocks = len(
-        numpy.unique(
-            (jj[positions] // block_height) * (raster_width // block_width + 1)
-            + ii[positions] // block_width
-        )
-    )
-    if (
-        tight_window.width * tight_window.height <= max_pixels
-        and 2 * occupied_blocks >= spanned_blocks
-    ):
-        yield tight_window, positions
-        return
-
-    native_block_pixels = block_height * block_width
-    if native_block_pixels > max_pixels:
-        yield from _plan_oversized_block_windows(
-            ii,
-            jj,
-            positions,
-            raster_width,
-            raster_height,
-            block_height,
-            block_width,
-            max_pixels,
-        )
-        return
-
-    block_rows = jj[positions] // block_height
-    block_columns = ii[positions] // block_width
-    grouped = _group_positions(block_rows, block_columns, positions)
-    columns_by_row = defaultdict(list)
-    for block_row, block_column in grouped:
-        columns_by_row[block_row].append(block_column)
-
-    max_blocks = max_pixels // native_block_pixels
-    active = {}
-    rectangles = []
-    previous_row = None
-    for block_row in sorted(columns_by_row):
-        if previous_row is not None and block_row != previous_row + 1:
-            rectangles.extend(active.values())
-            active = {}
-        runs = _horizontal_block_runs(
-            block_row,
-            sorted(columns_by_row[block_row]),
-            grouped,
-            max_blocks,
-        )
-        next_active = {}
-        for run in runs:
-            key = (run.first_column, run.last_column)
-            rectangle = active.pop(key, None)
-            run_width = run.last_column - run.first_column + 1
-            if (
-                rectangle is not None
-                and (rectangle.last_row - rectangle.first_row + 2) * run_width
-                <= max_blocks
-            ):
-                rectangle.last_row = block_row
-                rectangle.position_chunks.extend(run.position_chunks)
-                next_active[key] = rectangle
-            else:
-                if rectangle is not None:
-                    rectangles.append(rectangle)
-                next_active[key] = run
-        rectangles.extend(active.values())
-        active = next_active
-        previous_row = block_row
-    rectangles.extend(active.values())
-
-    for rectangle in rectangles:
-        row_off = rectangle.first_row * block_height
-        col_off = rectangle.first_column * block_width
-        row_end = min((rectangle.last_row + 1) * block_height, raster_height)
-        col_end = min((rectangle.last_column + 1) * block_width, raster_width)
-        yield (
-            rasterio.windows.Window(
-                col_off, row_off, col_end - col_off, row_end - row_off
-            ),
-            numpy.concatenate(rectangle.position_chunks),
-        )
-
-
-def _horizontal_block_runs(block_row, columns, grouped, max_blocks):
-    """Build contiguous, budget-capped runs for one native block row."""
-    runs = []
-    start = 0
-    while start < len(columns):
-        end = start + 1
-        while (
-            end < len(columns)
-            and columns[end] == columns[end - 1] + 1
-            and end - start < max_blocks
-        ):
-            end += 1
-        run_columns = columns[start:end]
-        runs.append(
-            _BlockRectangle(
-                block_row,
-                block_row,
-                run_columns[0],
-                run_columns[-1],
-                [grouped[(block_row, column)] for column in run_columns],
-            )
-        )
-        start = end
-    return runs
-
-
-def _plan_oversized_block_windows(
-    ii,
-    jj,
-    positions,
-    raster_width,
-    raster_height,
-    block_height,
-    block_width,
-    max_pixels,
-):
-    """Subdivide occupied native blocks which exceed the read budget."""
-    tile_width = min(block_width, max_pixels)
-    tile_height = max(1, min(block_height, max_pixels // tile_width))
-    block_rows = jj[positions] // block_height
-    block_columns = ii[positions] // block_width
-    row_offsets = (
-        block_rows * block_height
-        + (jj[positions] % block_height // tile_height) * tile_height
-    )
-    column_offsets = (
-        block_columns * block_width
-        + (ii[positions] % block_width // tile_width) * tile_width
-    )
-    grouped = _group_positions(row_offsets, column_offsets, positions)
-    for (row_off, col_off), window_positions in sorted(grouped.items()):
-        native_row_end = min(
-            (row_off // block_height + 1) * block_height, raster_height
-        )
-        native_col_end = min((col_off // block_width + 1) * block_width, raster_width)
-        yield (
-            rasterio.windows.Window(
-                col_off,
-                row_off,
-                min(col_off + tile_width, native_col_end) - col_off,
-                min(row_off + tile_height, native_row_end) - row_off,
-            ),
-            window_positions,
-        )
+    # check here, to name the columns in any error
+    _integer_indices(splits[index_i], index_i)
+    _integer_indices(splits[index_j], index_j)
+    with RasterSampler(
+        [raster],
+        bands=bands,
+        threads=threads,
+        max_raster_memory_mb=max_raster_memory_mb,
+        nodata=nodata,
+    ) as sampler:
+        sample = sampler.sample(splits[index_i], splits[index_j])[sampler.keys[0]]
+        band_dtypes = sampler.sources[0].band_dtypes
+    result = {}
+    for column, band in enumerate(sample.coords["band"]):
+        # a sample holds all bands in one dtype: give each band back its own
+        values = sample.values[:, column].astype(band_dtypes[band])
+        if numpy.ma.getmaskarray(values).any():
+            data = values.astype(numpy.result_type(values.dtype, numpy.float32))
+            data = data.filled(numpy.nan)
+        else:
+            data = numpy.ma.getdata(values)
+        result[int(band)] = pandas.Series(data, index=splits.index)
+    return result
 
 
 def _build_series(

@@ -8,14 +8,15 @@ implicitly reproject features to the raster CRS (and back) if they differ.
 
 import logging
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from os import PathLike
-from pathlib import Path
 
 import geopandas
 import numpy
 import pandas
 import pyarrow
 import pyarrow.compute
+import pyproj
 
 from snail.intersection import (
     GridDefinition,
@@ -36,12 +37,20 @@ from snail.intersection import (
 )
 from snail.io import (
     _is_rasterio_dataset,
-    _open_raster,
     band_column_name,
     extend_rasters_metadata,
     read_raster_band_data,
     read_raster_metadata,
 )
+from snail.sampling import (
+    RasterSampler,
+    _Described,
+    default_threads,
+    describe_rasters,
+    parse_bands,  # noqa: F401  # re-exported for the CLI and callers
+)
+from snail.sampling import normalise_rasters as _normalise_rasters
+from snail.sampling import raster_key as _raster_key
 
 # Module-level logger
 logger = logging.getLogger(__name__)
@@ -232,84 +241,84 @@ def _split_arrow_stage(
     return pyarrow.RecordBatchReader.from_batches(output_schema, batches())
 
 
-def _raster_info(raster):
-    with _open_raster(raster) as dataset:
-        grid = GridDefinition.from_rasterio(dataset)
-        bands = tuple(dataset.indexes)
-        layouts = {
-            band: (dataset.dtypes[band - 1], dataset.block_shapes[band - 1])
-            for band in bands
-        }
-    return grid, bands, layouts
-
-
-def _raster_output_schema(schema, layouts, bands, column, all_bands):
-    additions = {}
-    for band in bands:
-        name = band_column_name(column, band, len(all_bands))
-        additions[name] = pyarrow.field(
-            name,
-            pyarrow.from_numpy_dtype(numpy.dtype(layouts[band][0])),
-            nullable=True,
-        )
-    fields = [field for field in schema if field.name not in additions]
-    fields.extend(additions.values())
-    return pyarrow.schema(fields, metadata=schema.metadata), additions
-
-
-def _attribute_arrow_stage(
+def _sample_arrow_stage(
     source,
-    raster,
-    bands,
-    column,
-    all_bands,
-    index_i,
-    index_j,
-    max_raster_memory_mb,
-    layouts,
-    threads=1,
+    samplers,
+    *,
+    threads,
 ):
-    source = _arrow_reader(source)
-    invalid = [band for band in bands if band not in layouts]
-    if invalid:
-        raise ValueError(f"Raster does not contain band(s) {invalid}")
-    output_schema, additions = _raster_output_schema(
-        source.schema, layouts, bands, column, all_bands
-    )
-    bands_by_column = {
-        band_column_name(column, band, len(all_bands)): band for band in bands
-    }
+    """Attribute raster values to each batch of splits, in one pass
 
-    # threaded reads open the raster once per worker, so they need its path
-    threaded = threads > 1 and isinstance(raster, (str, PathLike))
+    ``samplers`` maps the names of each grid's index columns, ``(i, j)``, to
+    the :class:`RasterSampler` for the rasters on that grid. Only those
+    columns are read from a batch; its other columns pass through untouched.
+    """
+    source = _arrow_reader(source)
+    additions = {}
+    for sampler in samplers.values():
+        for raster in sampler.sources:
+            for band in raster.bands:
+                name = band_column_name(raster.key, band, raster.band_count)
+                additions[name] = (
+                    raster.key,
+                    raster.bands.index(band),
+                    pyarrow.field(
+                        name,
+                        pyarrow.from_numpy_dtype(raster.band_dtypes[band]),
+                        nullable=True,
+                    ),
+                )
+    fields = [field for field in source.schema if field.name not in additions]
+    fields.extend(field for _, _, field in additions.values())
+    output_schema = pyarrow.schema(fields, metadata=source.schema.metadata)
 
     def batches():
-        with _open_raster(raster) as dataset:
+        pool = ThreadPoolExecutor(threads, "snail-raster")
+        try:
+            for sampler in samplers.values():
+                sampler.open(pool)
             for batch in source:
-                frame = geopandas.GeoDataFrame.from_arrow(batch)
-                values = read_raster_values_for_splits(
-                    frame,
-                    raster if threaded else dataset,
-                    bands,
-                    index_i,
-                    index_j,
-                    max_raster_memory_mb,
-                    threads,
-                )
+                samples = {}
+                for (index_i, index_j), sampler in samplers.items():
+                    samples.update(
+                        sampler.sample(
+                            batch.column(index_i).to_numpy(zero_copy_only=False),
+                            batch.column(index_j).to_numpy(zero_copy_only=False),
+                        )
+                    )
                 arrays = []
                 for field in output_schema:
-                    if field.name in additions:
-                        band = bands_by_column[field.name]
-                        arrays.append(
-                            pyarrow.array(
-                                values[band], type=field.type, from_pandas=True
-                            )
-                        )
-                    else:
+                    if field.name not in additions:
                         arrays.append(batch.column(field.name))
+                        continue
+                    key, column, _ = additions[field.name]
+                    values = samples[key].values[:, column]
+                    arrays.append(
+                        pyarrow.array(
+                            numpy.ma.getdata(values).astype(
+                                field.type.to_pandas_dtype(), copy=False
+                            ),
+                            mask=numpy.ma.getmaskarray(values),
+                            type=field.type,
+                        )
+                    )
                 yield pyarrow.RecordBatch.from_arrays(arrays, schema=output_schema)
+        finally:
+            for sampler in samplers.values():
+                sampler.close()
+            pool.shutdown(wait=True)
 
     return pyarrow.RecordBatchReader.from_batches(output_schema, batches())
+
+
+def _require_rasterio(rasters):
+    if any(
+        not (isinstance(path, (str, PathLike)) or _is_rasterio_dataset(path))
+        for path in rasters.path
+    ):
+        raise TypeError(
+            "Streaming raster attribution requires rasterio datasets or paths"
+        )
 
 
 def iter_split_features_batches(
@@ -328,32 +337,35 @@ def iter_overlay_raster_batches(
     bands: list[int] | None = None,
     column: str | None = None,
     *,
-    max_raster_memory_mb: int = 256,
+    max_raster_memory_mb: float = 256,
     split_batch_size: int = STREAM_BATCH_SIZE,
-    threads: int = 1,
+    threads: int | None = None,
+    nodata: str = "null",
 ) -> pyarrow.RecordBatchReader:
-    """Lazily split Arrow feature batches and attribute one raster."""
-    if max_raster_memory_mb <= 0:
-        raise ValueError("max_raster_memory_mb must be positive")
-    if not (isinstance(raster, (str, PathLike)) or _is_rasterio_dataset(raster)):
-        raise TypeError(
-            "Streaming raster attribution requires a rasterio dataset or path"
-        )
-    grid, all_bands, layouts = _raster_info(raster)
-    selected = list(all_bands if bands is None else dict.fromkeys(map(int, bands)))
-    column = _raster_key(raster) if column is None else column
-    splits = _split_arrow_stage(features, grid, split_batch_size=split_batch_size)
-    return _attribute_arrow_stage(
-        splits,
-        raster,
-        selected,
-        column,
-        all_bands,
-        "index_i",
-        "index_j",
-        max_raster_memory_mb,
-        layouts,
-        threads,
+    """Lazily split Arrow feature batches and attribute one raster.
+
+    See :func:`overlay_raster` for the parameters.
+    """
+    rasters = pandas.DataFrame(
+        {
+            "path": [raster],
+            "key": [_raster_key(raster) if column is None else column],
+            "bands": [None if bands is None else tuple(map(int, bands))],
+        }
+    )
+    _require_rasterio(rasters)
+    threads = default_threads() if threads is None else threads
+    sampler = RasterSampler(
+        rasters,
+        threads=threads,
+        max_raster_memory_mb=max_raster_memory_mb,
+        nodata=nodata,
+    )
+    splits = _split_arrow_stage(
+        features, sampler.grid, split_batch_size=split_batch_size
+    )
+    return _sample_arrow_stage(
+        splits, {("index_i", "index_j"): sampler}, threads=threads
     )
 
 
@@ -361,60 +373,38 @@ def iter_overlay_rasters_batches(
     features,
     rasters: list | pandas.DataFrame,
     *,
-    max_raster_memory_mb: int = 256,
+    max_raster_memory_mb: float = 256,
     split_batch_size: int = STREAM_BATCH_SIZE,
-    threads: int = 1,
+    threads: int | None = None,
+    nodata: str = "null",
 ) -> pyarrow.RecordBatchReader:
-    """Lazily split Arrow batches over all grids and attribute all rasters."""
+    """Lazily split Arrow batches over all grids and attribute all rasters.
+
+    See :func:`overlay_rasters` for the parameters.
+    """
     if max_raster_memory_mb <= 0:
         raise ValueError("max_raster_memory_mb must be positive")
     rasters = _normalise_rasters(rasters)
-    if any(
-        not (isinstance(path, (str, PathLike)) or _is_rasterio_dataset(path))
-        for path in rasters.path
-    ):
-        raise TypeError(
-            "Streaming raster attribution requires rasterio datasets or paths"
-        )
+    _require_rasterio(rasters)
+    threads = default_threads() if threads is None else threads
 
-    grids = []
-    grid_ids = []
-    selected_bands = []
-    raster_infos = []
-    for raster in rasters.itertuples():
-        grid, all_bands, layouts = _raster_info(raster.path)
-        if grid not in grids:
-            grids.append(grid)
-        grid_ids.append(grids.index(grid))
-        given = getattr(raster, "bands", None)
-        selected_bands.append(all_bands if given is None else given)
-        raster_infos.append((all_bands, layouts))
-    rasters["grid_id"] = grid_ids
-    rasters["bands"] = selected_bands
+    # one sampler per distinct grid, numbered in order of first appearance
+    by_grid = {}
+    for source in describe_rasters(rasters):
+        by_grid.setdefault(source.grid, _Described()).append(source)
 
     result = _arrow_reader(features)
-    for grid_id, grid in enumerate(grids):
-        result = _split_arrow_stage(
-            result,
-            grid,
-            f"i_{grid_id}",
-            f"j_{grid_id}",
-            split_batch_size,
+    samplers = {}
+    for grid_id, (grid, sources) in enumerate(by_grid.items()):
+        index_columns = (f"i_{grid_id}", f"j_{grid_id}")
+        result = _split_arrow_stage(result, grid, *index_columns, split_batch_size)
+        samplers[index_columns] = RasterSampler(
+            sources,
+            threads=threads,
+            max_raster_memory_mb=max_raster_memory_mb,
+            nodata=nodata,
         )
-    for raster, (all_bands, layouts) in zip(rasters.itertuples(), raster_infos):
-        result = _attribute_arrow_stage(
-            result,
-            raster.path,
-            list(raster.bands),
-            raster.key,
-            all_bands,
-            f"i_{raster.grid_id}",
-            f"j_{raster.grid_id}",
-            max_raster_memory_mb,
-            layouts,
-            threads,
-        )
-    return result
+    return _sample_arrow_stage(result, samplers, threads=threads)
 
 
 def overlay_raster(
@@ -422,8 +412,9 @@ def overlay_raster(
     raster,
     bands: list[int] | None = None,
     column: str | None = None,
-    max_raster_memory_mb: int = 256,
-    threads: int = 1,
+    max_raster_memory_mb: float = 256,
+    threads: int | None = None,
+    nodata: str = "null",
 ) -> geopandas.GeoDataFrame:
     """Split features along a raster grid and attribute cell values
 
@@ -440,11 +431,18 @@ def overlay_raster(
         Output column name (default: raster filename stem). Values from a
         single band are attributed under this name directly, multiple bands
         under "{column}_band_{n}" for each band n.
-    max_raster_memory_mb : int
-        Maximum size, in MiB, of each application-managed raster read buffer.
-    threads : int
-        Threads reading raster windows from a raster path (default 1). Peak
-        buffer memory is up to ``threads * max_raster_memory_mb``.
+    max_raster_memory_mb : float
+        Total size, in MiB, of the raster read buffers held at once, across
+        all threads. The GDAL block cache is separate, and limited to
+        :data:`snail.sampling.GDAL_CACHE_MB` unless ``GDAL_CACHEMAX`` is set.
+    threads : int, optional
+        Threads reading raster windows (default:
+        :func:`snail.sampling.default_threads`). Rasters given as paths, or
+        as rasterio datasets that can be reopened by name, are read in the
+        pool; others in the calling thread.
+    nodata : {"null", "keep"}
+        Whether cells holding a band's nodata value are attributed as null
+        (NaN in a GeoDataFrame), the default, or as the value read.
 
     Returns
     -------
@@ -464,6 +462,7 @@ def overlay_raster(
                 column,
                 max_raster_memory_mb=max_raster_memory_mb,
                 threads=threads,
+                nodata=nodata,
             ).read_all()
         )
 
@@ -474,21 +473,12 @@ def overlay_raster(
         column = _raster_key(raster)
 
     splits = split_features(features, grid)
-    if isinstance(raster, (str, PathLike)) or _is_rasterio_dataset(raster):
-        values = read_raster_values_for_splits(
-            splits,
-            raster,
-            bands,
-            max_raster_memory_mb=max_raster_memory_mb,
-            threads=threads,
+    values = {
+        band_number: get_raster_values_for_splits(
+            splits, read_raster_band_data(raster, int(band_number))
         )
-    else:
-        values = {
-            band_number: get_raster_values_for_splits(
-                splits, read_raster_band_data(raster, int(band_number))
-            )
-            for band_number in bands
-        }
+        for band_number in bands
+    }
     for band_number in bands:
         band_column = band_column_name(column, band_number, len(all_bands))
         logger.info(
@@ -504,8 +494,9 @@ def overlay_raster(
 def overlay_rasters(
     features: geopandas.GeoDataFrame,
     rasters: list | pandas.DataFrame,
-    max_raster_memory_mb: int = 256,
-    threads: int = 1,
+    max_raster_memory_mb: float = 256,
+    threads: int | None = None,
+    nodata: str = "null",
 ) -> geopandas.GeoDataFrame:
     """Split features along multiple raster grids and attribute cell values
 
@@ -520,11 +511,18 @@ def overlay_rasters(
         Either a sequence of raster file paths or open rasterio datasets, or
         a DataFrame. Its required ``path`` column contains a path or dataset;
         optional ``bands`` and ``key`` columns select bands and output names.
-    max_raster_memory_mb : int
-        Maximum size, in MiB, of each application-managed raster read buffer.
-    threads : int
-        Threads reading raster windows from a raster path (default 1). Peak
-        buffer memory is up to ``threads * max_raster_memory_mb``.
+    max_raster_memory_mb : float
+        Total size, in MiB, of the raster read buffers held at once, across
+        all threads. The GDAL block cache is separate, and limited to
+        :data:`snail.sampling.GDAL_CACHE_MB` unless ``GDAL_CACHEMAX`` is set.
+    threads : int, optional
+        Threads reading raster windows (default:
+        :func:`snail.sampling.default_threads`). Rasters given as paths, or
+        as rasterio datasets that can be reopened by name, are read in the
+        pool; others in the calling thread.
+    nodata : {"null", "keep"}
+        Whether cells holding a band's nodata value are attributed as null
+        (NaN in a GeoDataFrame), the default, or as the value read.
 
     Returns
     -------
@@ -545,6 +543,7 @@ def overlay_rasters(
                 normalised,
                 max_raster_memory_mb=max_raster_memory_mb,
                 threads=threads,
+                nodata=nodata,
             ).read_all()
         )
 
@@ -571,6 +570,7 @@ def overlay_rasters(
                 f"j_{raster.grid_id}",
                 max_raster_memory_mb,
                 threads,
+                nodata,
             )
         else:
             values = {
@@ -669,82 +669,8 @@ def _geom_kinds(features: geopandas.GeoDataFrame) -> set:
 
 
 def _crs_equal(a, b) -> bool:
-    import pyproj
-
     return pyproj.CRS.from_user_input(a) == pyproj.CRS.from_user_input(b)
-
-
-def _raster_key(raster) -> str:
-    """Default output column name for a raster path or open dataset"""
-    name = getattr(raster, "name", None)
-    if name is None:
-        if isinstance(raster, (str, Path)):
-            name = raster
-        else:
-            return "raster"
-    stem = Path(str(name)).stem
-    return stem or "raster"
-
-
-def _format_key(row, colnames):
-    if colnames:
-        # stitch together from metadata columns
-        parts = []
-        for c in colnames:
-            parts.append(f"{c}:{row.loc[c]}")
-        key = "|".join(parts)
-    else:
-        # fall back to path as key
-        key = _raster_key(row.loc["path"])
-    return key
 
 
 def _describe_raster(raster) -> str:
     return str(getattr(raster, "name", raster))
-
-
-def _normalise_rasters(rasters) -> pandas.DataFrame:
-    """Coerce a sequence of paths/datasets or a DataFrame to a rasters table
-
-    Ensures "path" and "key" columns, and parses any "bands" values.
-    """
-    if isinstance(rasters, pandas.DataFrame):
-        df = rasters.copy()
-        if "path" not in df.columns:
-            raise ValueError("Expected rasters DataFrame to have a 'path' column")
-    else:
-        df = pandas.DataFrame({"path": list(rasters)})
-
-    if "key" not in df.columns:
-        colnames = sorted(set(df.columns) - {"path", "bands"})
-        keys = [_format_key(row, colnames) for _, row in df.iterrows()]
-
-        if len(set(keys)) != len(keys):
-            # duplicate filename stems - fall back to full paths as keys
-            keys = [_raster_key(p) for p in df.path]
-        df["key"] = keys
-
-    if "bands" in df.columns:
-        df["bands"] = df["bands"].apply(parse_bands)
-    return df
-
-
-def parse_bands(value) -> tuple | None:
-    """Parse a band numbers value to a tuple of ints
-
-    Accepts an int, a comma-separated string ("1,2,3"), or a list/tuple of
-    ints. Returns None for missing values (None or NaN), meaning "all bands".
-    """
-    if value is None:
-        return None
-    if isinstance(value, (list, tuple)):
-        return tuple(int(b) for b in value)
-    if isinstance(value, float):
-        if pandas.isna(value):
-            return None
-        return (int(value),)
-    if isinstance(value, str) and not value.strip():
-        return None
-    if isinstance(value, str):
-        return tuple(int(b) for b in value.split(","))
-    return (int(value),)
