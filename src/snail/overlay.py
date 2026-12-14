@@ -26,7 +26,13 @@ import xarray
 
 from snail._deprecation import deprecated
 from snail.intersection import GridDefinition
-from snail.io import open_feature_batches
+from snail.io import (
+    INDEX_PREFIX,
+    STREAM_BATCH_SIZE,
+    index_columns,
+    open_feature_batches,
+)
+from snail.io import arrow_reader as _arrow_reader
 from snail.sampling import (
     RasterSampler,
     _Described,
@@ -37,13 +43,7 @@ from snail.sampling import (
     parse_bands,
     raster_key,
 )
-from snail.splitting import (
-    INDEX_PREFIX,
-    STREAM_BATCH_SIZE,
-    index_columns,
-    split_stream,
-)
-from snail.splitting import arrow_reader as _arrow_reader
+from snail.splitting import split_stream
 from snail.tensors import flatten_tensors, value_array, value_field
 
 # Module-level logger
@@ -287,7 +287,9 @@ def _sample_stage(source, samplers, *, threads) -> pyarrow.RecordBatchReader:
     """
     source = _arrow_reader(source)
     values = {
-        raster.key: value_field(raster.key, raster.dtype, raster.dims, raster.coords)
+        raster.key: value_field(
+            raster.key, raster.dtype, raster.dims, raster.coords, _nodata(raster)
+        )
         for sampler in samplers.values()
         for raster in sampler.sources
     }
@@ -325,6 +327,17 @@ def _sample_stage(source, samplers, *, threads) -> pyarrow.RecordBatchReader:
             pool.shutdown(wait=True)
 
     return pyarrow.RecordBatchReader.from_batches(schema, batches())
+
+
+def _nodata(raster):
+    """A raster's nodata value, if it has one shared by all its bands"""
+    values = raster.nodata if isinstance(raster.nodata, list) else [raster.nodata]
+    # NaN != NaN, so compare their text
+    distinct = {None if v is None else repr(float(v)) for v in values}
+    if len(distinct) != 1 or None in distinct:
+        return None
+    value = float(values[0])
+    return numpy.dtype(raster.dtype).type(value) if numpy.isfinite(value) else value
 
 
 # -- Deprecated in 0.7 -------------------------------------------------------

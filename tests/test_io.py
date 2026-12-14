@@ -7,8 +7,12 @@ import xarray
 from numpy.testing import assert_array_equal
 from rasterio.crs import CRS
 
+import snail
 from snail.intersection import GridDefinition
 from snail.io import (
+    is_parquet,
+    open_feature_batches,
+    read_features,
     read_raster_band_data,
     read_raster_metadata,
     write_grid_to_raster,
@@ -105,3 +109,31 @@ def test_read_raster_band_data_from_multiband_dataarray(sample_dataarray):
 
     with pytest.raises(ValueError, match="band_number must be >= 1"):
         read_raster_band_data(multi, band_number=0)
+
+
+def test_is_parquet_goes_by_extension_unless_sniffing(tmp_path, lines_over_raster):
+    unnamed = tmp_path / "assets"
+    lines_over_raster.to_parquet(unnamed)
+    lines_over_raster.to_file(tmp_path / "assets.gpkg")
+
+    assert is_parquet("pieces.GPQ")
+    assert is_parquet(tmp_path / "missing.parquet")  # to be written
+    assert not is_parquet(unnamed)
+    assert is_parquet(unnamed, sniff=True)
+    assert not is_parquet(tmp_path / "assets.gpkg", sniff=True)
+    assert not is_parquet(tmp_path / "missing", sniff=True)
+    assert not is_parquet(tmp_path, sniff=True)  # a directory
+    assert not is_parquet("/vsicurl/https://example.com/assets", sniff=True)
+
+
+def test_parquet_without_its_extension_is_read_as_parquet(
+    tmp_path, lines_over_raster, two_band_raster
+):
+    unnamed = tmp_path / "assets"
+    lines_over_raster.to_parquet(unnamed)
+
+    assert read_features(unnamed)["name"].tolist() == ["a", "b"]
+    with open_feature_batches(unnamed) as batches:
+        assert batches.read_all().num_rows == 2
+    pieces = snail.overlay(unnamed, two_band_raster, bands=[1]).read_all()
+    assert pieces.column("two_band").to_pylist() == [0.0, 1.0, 22.0]

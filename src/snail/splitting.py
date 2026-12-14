@@ -19,16 +19,15 @@ import pyproj
 import shapely
 
 from snail.core.intersections import split_geometries as _split_geometries_core
-from snail.io import _geoparquet_schema
-
-#: Rows in a batch of features read from an in-memory table, and the target
-#: number of pieces in a batch of split output. All the pieces of one feature
-#: go into the same batch, so a batch can be larger.
-STREAM_BATCH_SIZE = 65_536
-
-#: Prefix of the cell index columns: ``cell_i_0`` and ``cell_j_0`` for the
-#: first grid, and so on.
-INDEX_PREFIX = "cell_"
+from snail.io import (
+    INDEX_PREFIX,
+    STREAM_BATCH_SIZE,
+    _extension,
+    _geoparquet_schema,
+    arrow_reader,
+    geometry_field,
+    index_columns,
+)
 
 _WKB_SCHEMA = pyarrow.schema(
     [
@@ -40,59 +39,6 @@ _WKB_SCHEMA = pyarrow.schema(
         )
     ]
 )
-
-
-def index_columns(index_prefix: str, grid_number: int) -> tuple[str, str]:
-    """Names of the column and row index columns of the nth grid"""
-    return f"{index_prefix}i_{grid_number}", f"{index_prefix}j_{grid_number}"
-
-
-def arrow_reader(features, batch_size=STREAM_BATCH_SIZE):
-    """Normalise an Arrow object or GeoDataFrame to a RecordBatchReader."""
-    # imported here: geopandas is heavy, and only this branch needs it
-    import geopandas
-
-    if isinstance(features, geopandas.GeoDataFrame):
-        table = pyarrow.table(features.to_arrow(geometry_encoding="WKB"))
-        return pyarrow.RecordBatchReader.from_batches(
-            table.schema,
-            table.to_batches(max_chunksize=batch_size),
-        )
-    if isinstance(features, pyarrow.RecordBatchReader):
-        return features
-    if isinstance(features, pyarrow.RecordBatch):
-        return pyarrow.RecordBatchReader.from_batches(features.schema, [features])
-    if isinstance(features, pyarrow.Table):
-        return pyarrow.RecordBatchReader.from_batches(
-            features.schema, features.to_batches(max_chunksize=batch_size)
-        )
-    return pyarrow.RecordBatchReader.from_stream(features)
-
-
-def _extension(field):
-    """Extension name and serialized metadata, from a registered type or field metadata"""
-    if isinstance(field.type, pyarrow.ExtensionType):
-        return (
-            field.type.extension_name.encode(),
-            field.type.__arrow_ext_serialize__(),
-        )
-    metadata = field.metadata or {}
-    return (
-        metadata.get(b"ARROW:extension:name", b""),
-        metadata.get(b"ARROW:extension:metadata"),
-    )
-
-
-def geometry_field(schema):
-    """The single GeoArrow geometry field of a schema"""
-    fields = []
-    for field in schema:
-        extension, _ = _extension(field)
-        if extension.startswith((b"geoarrow.", b"ogc.")):
-            fields.append(field)
-    if len(fields) != 1:
-        raise ValueError("Expected exactly one GeoArrow geometry column")
-    return fields[0]
 
 
 def _wkb_field(field):

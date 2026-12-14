@@ -9,10 +9,12 @@ import pandas
 from snail.intersection import GridDefinition
 from snail.io import (
     arrow_crs,
+    is_parquet,
     open_feature_batches,
     read_layer_names,
     read_raster_metadata,
     write_feature_batches,
+    write_split_dataset,
 )
 from snail.overlay import overlay
 from snail.overlay import split as split_along
@@ -20,6 +22,51 @@ from snail.sampling import parse_bands, raster_key
 
 # Module-level logger
 logger = logging.getLogger(__name__)
+
+
+def _add_paired_arguments(parser):
+    parser.add_argument(
+        "--id-column",
+        type=str,
+        required=False,
+        help="Feature column identifying each piece's feature in the Zarr store",
+    )
+    parser.add_argument(
+        "--coords",
+        type=str,
+        nargs="+",
+        default=(),
+        help="Other feature columns to label pieces with in the Zarr store",
+    )
+
+
+def _check_paired_output(output, id_column):
+    """Exit unless paired output can be written next to ``output``"""
+    if id_column is None:
+        sys.exit("Error: Expected --id-column to label pieces in the Zarr store")
+    if not is_parquet(output):
+        sys.exit(
+            "Error: Expected a GeoParquet (.parquet, .geoparquet or .gpq) output to "
+            "pair with a Zarr store"
+        )
+
+
+def _write(splits, output, *, layer=None, zarr_path=None, args=None):
+    if zarr_path is None:
+        write_feature_batches(splits, output, layer=layer)
+        return
+    logger.info("Writing %s and %s", output, zarr_path)
+    try:
+        write_split_dataset(
+            splits,
+            output,
+            zarr_path,
+            id_column=args.id_column,
+            coords=args.coords,
+            chunk_size=args.batch_size,
+        )
+    except ValueError as error:
+        sys.exit(f"Error: Writing {output} and {zarr_path}: {error}")
 
 
 def snail(args=None):
@@ -130,8 +177,18 @@ def snail(args=None):
         type=str,
         required=True,
         help="Output file (any geopandas-supported format, or GeoParquet if "
-        "the extension is '.parquet' or '.geoparquet')",
+        "the extension is '.parquet', '.geoparquet' or '.gpq')",
     )
+    parser_split.add_argument(
+        "-z",
+        "--output-zarr",
+        type=str,
+        required=False,
+        help="Zarr store to write raster values to, beside a GeoParquet "
+        "--output holding the split features (requires --attribute and "
+        "--id-column)",
+    )
+    _add_paired_arguments(parser_split)
     parser_split.set_defaults(func=split)
 
     parser_process = subparsers.add_parser(
@@ -175,6 +232,15 @@ def snail(args=None):
         default=65_536,
         help="Maximum feature/split rows per streaming batch (default: 65536)",
     )
+    parser_process.add_argument(
+        "-z",
+        "--output-zarr",
+        action="store_true",
+        help="Write raster values to a Zarr store beside each GeoParquet "
+        "output, named as the output with a '.zarr' extension (requires "
+        "--id-column)",
+    )
+    _add_paired_arguments(parser_process)
     parser_process.set_defaults(func=process)
 
     args = parser.parse_args(args)
@@ -231,6 +297,13 @@ def split(args):
         grid = None  # read CRS from features
     logger.info(f"Splitting {grid=}")
 
+    if args.output_zarr is not None:
+        if not (args.attribute and args.raster):
+            sys.exit("Error: Expected --attribute and --raster to write --output-zarr")
+        if args.all_layers:
+            sys.exit("Error: Expected a single layer to write --output-zarr")
+        _check_paired_output(args.output, args.id_column)
+
     if args.all_layers:
         if Path(args.output).suffix.lower() != ".gpkg":
             sys.exit(
@@ -267,8 +340,12 @@ def split(args):
             else:
                 splits = split_along(features, layer_grid, batch_size=args.batch_size)
 
-            write_feature_batches(
-                splits, args.output, layer=layer if args.all_layers else None
+            _write(
+                splits,
+                args.output,
+                layer=layer if args.all_layers else None,
+                zarr_path=args.output_zarr,
+                args=args,
             )
 
 
@@ -297,6 +374,9 @@ def process(args):
     # fill in default output paths where not specified
     rasters_name = Path(args.rasters).stem
     vector_layers = _fill_output_paths(vector_layers, rasters_name)
+    if args.output_zarr:
+        for output_path in vector_layers.output_path:
+            _check_paired_output(output_path, args.id_column)
 
     for vector_layer in vector_layers.itertuples():
         _process_layer(
@@ -305,6 +385,7 @@ def process(args):
             max_raster_memory_mb=args.max_raster_memory_mb,
             batch_size=args.batch_size,
             threads=args.threads,
+            args=args,
         )
 
 
@@ -315,6 +396,7 @@ def _process_layer(
     max_raster_memory_mb: float = 256,
     batch_size: int = 65_536,
     threads: int | None = None,
+    args=None,
 ):
     vector_path = Path(vector_layer.path)
     layer = getattr(vector_layer, "layer", None)
@@ -331,7 +413,11 @@ def _process_layer(
             batch_size=batch_size,
             threads=threads,
         )
-        write_feature_batches(with_data, vector_layer.output_path)
+        output_path = Path(vector_layer.output_path)
+        zarr_path = None
+        if args is not None and args.output_zarr:
+            zarr_path = output_path.with_suffix(".zarr")
+        _write(with_data, output_path, zarr_path=zarr_path, args=args)
 
 
 def _expand_layers(vector_layers: pandas.DataFrame) -> pandas.DataFrame:

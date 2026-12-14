@@ -8,8 +8,10 @@ field metadata, under :data:`COORDS_METADATA`, as JSON::
 
     {"dims": ["rp"], "coords": {"rp": {"dtype": "int64", "values": [10, 100]}}}
 
-A scalar column has the same metadata if it has scalar coordinates, such as
-the band a single band was selected from.
+A scalar column has the same metadata, with any scalar coordinates, such as
+the band a single band was selected from. The metadata also holds the
+raster's nodata value, under ``"nodata"``, and marks the column as a value
+column (see :func:`is_value`).
 
 Tables, GeoDataFrames and vector files can't hold tensor columns usefully, so
 :func:`flatten_tensors` flattens them into a column per element, named by
@@ -76,21 +78,43 @@ def _decode_labels(encoded) -> numpy.ndarray:
     return numpy.asarray(encoded["values"], dtype=encoded["dtype"])
 
 
-def value_field(key: str, dtype, dims=(), coords=None) -> pyarrow.Field:
-    """The Arrow field of a raster's values: scalar, or a tensor of its dims"""
+def value_field(key: str, dtype, dims=(), coords=None, nodata=None) -> pyarrow.Field:
+    """The Arrow field of a raster's values: scalar, or a tensor of its dims
+
+    The field metadata marks it as a value column, with the labels along
+    its dimensions, any scalar coordinates and the raster's nodata value.
+    """
     coords = coords or {}
     value_type = pyarrow.from_numpy_dtype(numpy.dtype(dtype))
     if dims:
         shape = tuple(len(coords[dim]) for dim in dims)
         value_type = pyarrow.fixed_shape_tensor(value_type, shape, dim_names=list(dims))
-    metadata = None
-    if coords:
-        encoded = {
-            "dims": list(dims),
-            "coords": {dim: _encode_labels(v) for dim, v in coords.items()},
-        }
-        metadata = {COORDS_METADATA: json.dumps(encoded).encode()}
+    encoded = {
+        "dims": list(dims),
+        "coords": {dim: _encode_labels(v) for dim, v in coords.items()},
+        "nodata": None if nodata is None else _json_number(nodata),
+    }
+    metadata = {COORDS_METADATA: json.dumps(encoded).encode()}
     return pyarrow.field(key, value_type, nullable=True, metadata=metadata)
+
+
+def _json_number(value):
+    value = numpy.asarray(value).item()
+    if isinstance(value, float) and not numpy.isfinite(value):
+        return str(value)  # "nan", "inf" or "-inf"
+    return value
+
+
+def is_value(field: pyarrow.Field) -> bool:
+    """Whether a field holds a raster's values"""
+    return COORDS_METADATA in (field.metadata or {})
+
+
+def field_nodata(field: pyarrow.Field):
+    """The nodata value recorded for a value column, or None"""
+    encoded = (field.metadata or {}).get(COORDS_METADATA)
+    nodata = json.loads(encoded).get("nodata") if encoded else None
+    return float(nodata) if isinstance(nodata, str) else nodata
 
 
 def field_coords(field: pyarrow.Field) -> tuple[tuple[str, ...], dict]:

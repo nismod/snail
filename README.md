@@ -123,6 +123,20 @@ batches are read. In a stream, each raster's values are one column, named by
 its key: a `fixed_shape_tensor` column if the raster has dimensions other than
 its spatial ones, with the labels along each in the field metadata.
 
+To keep the values of rasters with many dimensions compact, write a stream as
+a GeoParquet file of the pieces paired with a Zarr store of their values, one
+variable per raster with dimensions `(split, *dims)`, row-aligned with the
+file. Each paired filename is stored in the other's zarr/parquet metadata.
+
+```python
+>>> from snail.io import read_split_dataset, write_split_dataset
+>>> write_split_dataset(
+...     snail.overlay("assets.gpq", xarray.open_zarr("flood.zarr")),
+...     "pieces.gpq", "values.zarr", id_column="asset_id",
+... )
+>>> pieces, values = read_split_dataset("pieces.gpq", "values.zarr")
+```
+
 `overlay_raster`, `overlay_rasters` and `split_features`, and the v0.6 helpers
 in `snail.intersection`, are now deprecated and will be removed in v0.8.
 
@@ -163,9 +177,15 @@ in Arrow batches; use `--batch-size` to tune the number of rows targeted in each
 batch. A single feature and all of its pieces stay together, so one unusually
 large feature may exceed that target.
 
+With a GeoParquet `--output` `snail split ... -z values.zarr` writes the values
+to a paired Zarr store instead, as does `snail process -z`:
+- `snail process` writes values beside each output with a `.zarr` extension
+- `--id-column asset_id` is required to identify the asset id column
+- `--coords` adds other columns to label pieces in the store
+
 Input features can be any vector format readable by geopandas (GeoPackage,
 Shapefile, GeoJSON, GeoParquet...), and the output format is picked from the
-output file extension (`.parquet` or `.geoparquet` for GeoParquet). Pick a
+output file extension (`.parquet`, `.geoparquet` or `.gpq` for GeoParquet). Pick a
 layer from a multi-layer file with `--layer NAME`, or split every layer with
 `--all-layers` (writing each to a layer of a GeoPackage output). Attributed
 values from a single-band raster, or a single band selected with e.g. `--band

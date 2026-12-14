@@ -1,9 +1,10 @@
 import json
 import logging
+import os
+import warnings
 from contextlib import contextmanager
 from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING, Union
 
 import geopandas
 import numpy
@@ -13,17 +14,59 @@ import pyarrow.parquet
 import pyogrio
 import pyproj
 import rasterio
+import xarray
+import zarr
 
 from snail.intersection import (
     GridDefinition,
     _is_xarray_dataarray,
 )
-
-if TYPE_CHECKING:
-    import xarray
+from snail.tensors import (
+    field_coords,
+    field_nodata,
+    flatten_tensors,
+    is_tensor,
+    is_value,
+)
 
 # Module-level logger
 logger = logging.getLogger(__name__)
+
+#: Rows in a batch of features read from an in-memory table, and the target
+#: number of pieces in a batch of split output. All the pieces of one feature
+#: go into the same batch, so a batch can be larger.
+STREAM_BATCH_SIZE = 65_536
+
+#: Prefix of the cell index columns: ``cell_i_0`` and ``cell_j_0`` for the
+#: first grid, and so on.
+INDEX_PREFIX = "cell_"
+
+#: File extensions read and written as GeoParquet
+PARQUET_SUFFIXES = (".parquet", ".geoparquet", ".gpq")
+
+
+#: The first four bytes of a Parquet file: plain, or with an encrypted footer
+_PARQUET_MAGIC = (b"PAR1", b"PARE")
+
+
+def is_parquet(path, *, sniff: bool = False) -> bool:
+    """Whether a path is GeoParquet
+
+    By its extension, one of :data:`PARQUET_SUFFIXES`. With ``sniff=True``,
+    a local file with any other extension, or none, is GeoParquet if it
+    starts with Parquet's magic bytes. Files to be written, directories and
+    remote paths go by their extension alone.
+    """
+    if Path(path).suffix.lower() in PARQUET_SUFFIXES:
+        return True
+    if not sniff:
+        return False
+    try:
+        with open(path, "rb") as file:
+            return file.read(4) in _PARQUET_MAGIC
+    except OSError:
+        # missing, a directory, a remote or GDAL virtual path: let GDAL try
+        return False
 
 
 def band_column_name(key: str, band_number: int, number_of_bands: int) -> str:
@@ -56,9 +99,9 @@ def _open_raster(raster):
 
 
 def read_raster_band_data(
-    source: Union[str, PathLike, "xarray.DataArray"],
+    source: str | PathLike | xarray.DataArray,
     band_number: int = 1,
-) -> Union[numpy.ndarray, "xarray.DataArray"]:
+) -> numpy.ndarray | xarray.DataArray:
     """Read a single band from a raster path, open rasterio dataset or DataArray"""
     if band_number < 1:
         raise ValueError(f"band_number must be >= 1, got {band_number}")
@@ -112,7 +155,7 @@ def extend_rasters_metadata(
 
 
 def read_raster_metadata(
-    source: Union[str, PathLike, "xarray.DataArray"],
+    source: str | PathLike | xarray.DataArray,
 ) -> tuple[GridDefinition, tuple[int]]:
     """Read grid definition and band indexes from a raster path, an open
     rasterio dataset or an xarray DataArray"""
@@ -126,7 +169,7 @@ def read_raster_metadata(
 
 
 def read_features(path, layer=None):
-    if Path(path).suffix in (".parquet", ".geoparquet"):
+    if is_parquet(path, sniff=True):
         features = geopandas.read_parquet(path)
     else:
         if layer is not None:
@@ -137,35 +180,99 @@ def read_features(path, layer=None):
     return features[~features.geometry.isna()]
 
 
-def geometry_field(schema: pyarrow.Schema) -> pyarrow.Field:
-    """Return the single GeoArrow geometry field in an Arrow schema."""
-    fields = [
-        field
-        for field in schema
-        if (field.metadata or {})
-        .get(b"ARROW:extension:name", b"")
-        .startswith((b"geoarrow.", b"ogc."))
-    ]
+# -- Arrow streams of features -------------------------------------------------
+
+
+def index_columns(index_prefix: str, grid_number: int) -> tuple[str, str]:
+    """Names of the column and row index columns of the nth grid"""
+    return f"{index_prefix}i_{grid_number}", f"{index_prefix}j_{grid_number}"
+
+
+def arrow_reader(features, batch_size=STREAM_BATCH_SIZE):
+    """Normalise an Arrow object or GeoDataFrame to a RecordBatchReader."""
+    if isinstance(features, geopandas.GeoDataFrame):
+        table = pyarrow.table(features.to_arrow(geometry_encoding="WKB"))
+        return pyarrow.RecordBatchReader.from_batches(
+            table.schema,
+            table.to_batches(max_chunksize=batch_size),
+        )
+    if isinstance(features, pyarrow.RecordBatchReader):
+        return features
+    if isinstance(features, pyarrow.RecordBatch):
+        return pyarrow.RecordBatchReader.from_batches(features.schema, [features])
+    if isinstance(features, pyarrow.Table):
+        return pyarrow.RecordBatchReader.from_batches(
+            features.schema, features.to_batches(max_chunksize=batch_size)
+        )
+    return pyarrow.RecordBatchReader.from_stream(features)
+
+
+def _extension(field):
+    """Extension name and serialized metadata, from a registered type or field metadata"""
+    if isinstance(field.type, pyarrow.ExtensionType):
+        return (
+            field.type.extension_name.encode(),
+            field.type.__arrow_ext_serialize__(),
+        )
+    metadata = field.metadata or {}
+    return (
+        metadata.get(b"ARROW:extension:name", b""),
+        metadata.get(b"ARROW:extension:metadata"),
+    )
+
+
+def geometry_field(schema):
+    """The single GeoArrow geometry field of a schema"""
+    fields = []
+    for field in schema:
+        extension, _ = _extension(field)
+        if extension.startswith((b"geoarrow.", b"ogc.")):
+            fields.append(field)
     if len(fields) != 1:
         raise ValueError("Expected exactly one GeoArrow geometry column")
     return fields[0]
 
 
+def _geoparquet_schema(schema):
+    """The schema, with GeoParquet ``geo`` metadata describing its geometry
+
+    Written so that the stream can be written to a Parquet file as it is,
+    and read back as GeoParquet.
+    """
+    geometry = geometry_field(schema)
+    extension, extension_metadata = _extension(geometry)
+    encoding = (
+        "WKB" if extension.endswith(b"wkb") else extension.decode().split(".")[-1]
+    )
+    crs = json.loads(extension_metadata or b"{}").get("crs")
+    column = {"encoding": encoding, "geometry_types": []}
+    if crs is not None:
+        column["crs"] = crs
+    geo = {
+        "primary_column": geometry.name,
+        "columns": {geometry.name: column},
+        "version": "1.0.0",
+        "creator": {"library": "snail"},
+    }
+    metadata = dict(schema.metadata or {})
+    metadata[b"geo"] = json.dumps(geo).encode()
+    return schema.with_metadata(metadata)
+
+
 def arrow_crs(schema: pyarrow.Schema):
     """Read CRS JSON from a GeoArrow geometry field, if present."""
-    metadata = geometry_field(schema).metadata or {}
-    encoded = metadata.get(b"ARROW:extension:metadata")
+    _, encoded = _extension(geometry_field(schema))
     if not encoded:
         return None
     return json.loads(encoded).get("crs")
 
 
 @contextmanager
-def open_feature_batches(path, layer=None, batch_size: int = 65_536):
+def open_feature_batches(path, layer=None, batch_size: int = STREAM_BATCH_SIZE):
     """Open a vector source as a bounded Arrow record-batch stream."""
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
-    if Path(path).suffix.lower() in (".parquet", ".geoparquet"):
+    if is_parquet(path, sniff=True):
         parquet = pyarrow.parquet.ParquetFile(path)
         yield pyarrow.RecordBatchReader.from_batches(
             parquet.schema_arrow,
@@ -179,30 +286,6 @@ def open_feature_batches(path, layer=None, batch_size: int = 65_536):
         yield reader
 
 
-def _geoparquet_schema(schema: pyarrow.Schema) -> pyarrow.Schema:
-    geometry = geometry_field(schema)
-    field_metadata = geometry.metadata or {}
-    extension = field_metadata.get(b"ARROW:extension:name", b"geoarrow.wkb")
-    encoding = (
-        "WKB" if extension.endswith(b"wkb") else extension.decode().split(".")[-1]
-    )
-    extension_metadata = json.loads(
-        field_metadata.get(b"ARROW:extension:metadata", b"{}")
-    )
-    column = {"encoding": encoding, "geometry_types": []}
-    if extension_metadata.get("crs") is not None:
-        column["crs"] = extension_metadata["crs"]
-    geo = {
-        "primary_column": geometry.name,
-        "columns": {geometry.name: column},
-        "version": "1.0.0",
-        "creator": {"library": "snail"},
-    }
-    metadata = dict(schema.metadata or {})
-    metadata[b"geo"] = json.dumps(geo).encode()
-    return schema.with_metadata(metadata)
-
-
 def write_feature_batches(reader, path, layer=None):
     """Write an Arrow stream incrementally, as GeoParquet or through GDAL
 
@@ -210,15 +293,13 @@ def write_feature_batches(reader, path, layer=None):
     :func:`snail.tensors.flatten_tensors`), so that the file reads back
     into a GeoDataFrame as plain columns.
     """
-    from snail.tensors import flatten_tensors
-
     reader = (
         reader
         if isinstance(reader, pyarrow.RecordBatchReader)
         else pyarrow.RecordBatchReader.from_stream(reader)
     )
     reader = flatten_tensors(reader)
-    if Path(path).suffix.lower() in (".parquet", ".geoparquet"):
+    if is_parquet(path):
         schema = _geoparquet_schema(reader.schema)
         with pyarrow.parquet.ParquetWriter(path, schema) as writer:
             for batch in reader:
@@ -248,12 +329,12 @@ def read_layer_names(path) -> list[str]:
 def write_features(features: geopandas.GeoDataFrame, path, layer=None):
     """Write features to a vector file or GeoParquet, depending on file extension
 
-    Paths ending ".parquet" or ".geoparquet" are written with
+    Paths ending ".parquet", ".geoparquet" or ".gpq" are written with
     `geopandas.GeoDataFrame.to_parquet`, anything else is passed to
     `geopandas.GeoDataFrame.to_file` (with `layer` if provided, for formats
     such as GeoPackage which support multiple layers).
     """
-    if Path(path).suffix in (".parquet", ".geoparquet"):
+    if is_parquet(path):
         if layer is not None:
             raise ValueError(
                 f"Cannot write layer {layer!r} to {path}: Parquet output does not support layers"
@@ -312,7 +393,7 @@ def write_grid_to_raster(
         dataset.write(array.astype(target_dtype, copy=False), 1)
 
 
-def _get_spatial_dims(data_array: "xarray.DataArray") -> tuple[str, str]:
+def _get_spatial_dims(data_array: xarray.DataArray) -> tuple[str, str]:
     x_dim = data_array.rio.x_dim
     y_dim = data_array.rio.y_dim
     if not x_dim or not y_dim:
@@ -321,8 +402,8 @@ def _get_spatial_dims(data_array: "xarray.DataArray") -> tuple[str, str]:
 
 
 def _select_dataarray_band(
-    data_array: "xarray.DataArray", band_number: int
-) -> "xarray.DataArray":
+    data_array: xarray.DataArray, band_number: int
+) -> xarray.DataArray:
     if band_number < 1:
         raise ValueError(f"band_number must be >= 1, got {band_number}")
     spatial_dims = set(_get_spatial_dims(data_array))
@@ -355,7 +436,7 @@ def _select_dataarray_band(
 
 
 def _read_dataarray_metadata(
-    data_array: "xarray.DataArray",
+    data_array: xarray.DataArray,
 ) -> tuple[GridDefinition, tuple[int]]:
     spatial_dims = set(_get_spatial_dims(data_array))
     non_spatial_dims = [dim for dim in data_array.dims if dim not in spatial_dims]
@@ -379,3 +460,280 @@ def _read_dataarray_metadata(
         )
 
     return grid, band_numbers
+
+
+#: Key, in the GeoParquet file metadata and the Zarr store's attributes, of
+#: each file's record of the other
+PAIRED_KEY = "snail:paired"
+
+
+def write_split_dataset(
+    pieces,
+    path,
+    zarr_path,
+    *,
+    id_column: str,
+    coords=(),
+    index_prefix: str = "cell_",
+    chunk_size: int = 65_536,
+) -> int:
+    """Write overlay results as a GeoParquet file and a Zarr store, streaming
+
+    The pieces' geometry and attributes go to the GeoParquet file, one row
+    per piece. Each raster's values go to the Zarr store (format 3), as a
+    variable with dimensions ``(split, *dims)``, written a batch at a time:
+    an overlay of any size can be written in bounded memory. The two are
+    row-aligned: the nth piece in the file is ``split = n`` in the store.
+
+    Parameters
+    ----------
+    pieces
+        A stream from :func:`snail.overlay` (or a Table, or GeoDataFrame
+        with value columns), holding ``split_id``, the cell index columns
+        and each raster's value column
+    path : str | pathlib.Path
+        GeoParquet file to write
+    zarr_path : str | pathlib.Path
+        Zarr store to write, replacing any already there
+    id_column : str
+        Column identifying each piece's feature. It labels ``split`` in the
+        store, with ``split_id`` and the cell indices, so that values can be
+        grouped by feature without reading the GeoParquet file.
+    coords : sequence of str
+        Other columns to label ``split`` with in the store, such as an
+        asset type to select damage curves by. They stay in the file too.
+    index_prefix : str
+        Prefix of the cell index columns (default: "cell_")
+    chunk_size : int
+        Length of the store's chunks along ``split``. Chunks are whole along
+        every other dimension.
+
+    Returns
+    -------
+    int
+        The number of pieces written
+
+    Notes
+    -----
+    Values keep their raster's data type. Missing floats are NaN; missing
+    integers are the raster's nodata value (or else the type's minimum, or
+    maximum for unsigned types), recorded as ``_FillValue``, which xarray
+    reads as NaN. A raster's scalar coordinates, such as the band a single
+    band was selected from, are attributes of its variable. Rasters with a
+    dimension of the same name must have the same labels along it.
+
+    Each file records the other's path, relative to its own directory, and
+    the number of pieces. :func:`read_split_dataset` checks that they match.
+    """
+
+    reader = arrow_reader(pieces)
+    schema = reader.schema
+    values = [field for field in schema if is_value(field)]
+    if not values:
+        raise ValueError(
+            "Expected raster value columns, as snail.overlay gives; to write "
+            "split features alone, use write_feature_batches"
+        )
+    features = [field for field in schema if not is_value(field)]
+    names = {field.name for field in features}
+    cells = []
+    while index_columns(index_prefix, len(cells) // 2)[0] in names:
+        cells.extend(index_columns(index_prefix, len(cells) // 2))
+    labels = list(dict.fromkeys([id_column, "split_id", *cells, *coords]))
+    missing = [name for name in labels if name not in names]
+    if missing:
+        raise ValueError(f"Expected feature columns {missing} to label pieces")
+
+    # dimensions shared by several rasters must be labelled alike
+    dimensions = {}
+    for field in values:
+        dims, field_labels = field_coords(field)
+        for dim in dims:
+            known = dimensions.setdefault(dim, field_labels[dim])
+            if not numpy.array_equal(known, field_labels[dim]):
+                raise ValueError(
+                    f"Rasters have different labels along dimension {dim!r}: "
+                    f"{known.tolist()} and {field_labels[dim].tolist()}"
+                )
+        if dims and "split" in dims:
+            raise ValueError(f"Raster {field.name!r} has a dimension named 'split'")
+
+    path = Path(path)
+    zarr_path = Path(zarr_path)
+    group = zarr.open_group(zarr_path, mode="w", zarr_format=3)
+    for dim, dim_labels in dimensions.items():
+        _write_labels(group, dim, dim_labels)
+
+    label_arrays = {}
+    for name in labels:
+        dtype = _numpy_dtype(schema.field(name).type)
+        label_arrays[name] = group.create_array(
+            name,
+            shape=(0,),
+            chunks=(chunk_size,),
+            dtype=dtype,
+            dimension_names=["split"],
+        )
+
+    value_arrays = {}
+    for field in values:
+        dims, field_labels = field_coords(field)
+        if is_tensor(field):
+            dtype = numpy.dtype(field.type.value_type.to_pandas_dtype())
+            shape = tuple(field.type.shape)
+        else:
+            dtype = numpy.dtype(field.type.to_pandas_dtype())
+            shape = ()
+        attrs = {"coordinates": " ".join(labels)}
+        if dtype.kind == "f":
+            fill = numpy.nan
+        else:
+            fill = field_nodata(field)
+            if fill is None:
+                info = numpy.iinfo(dtype)
+                fill = info.max if dtype.kind == "u" else info.min
+            fill = dtype.type(fill).item()
+            attrs["_FillValue"] = fill
+        for dim, label in field_labels.items():
+            if dim not in dims:
+                attrs[dim] = _json_label(label)
+        array = group.create_array(
+            field.name,
+            shape=(0, *shape),
+            chunks=(chunk_size, *shape),
+            dtype=dtype,
+            fill_value=fill,
+            dimension_names=["split", *dims],
+        )
+        array.attrs.update(attrs)
+        value_arrays[field.name] = (array, fill)
+
+    feature_schema = _geoparquet_schema(
+        pyarrow.schema(features, metadata=schema.metadata)
+    )
+    rows = 0
+    with pyarrow.parquet.ParquetWriter(path, feature_schema) as writer:
+        for batch in reader:
+            count = batch.num_rows
+            if count == 0:
+                continue
+            writer.write_batch(
+                pyarrow.RecordBatch.from_arrays(
+                    [batch.column(field.name) for field in features],
+                    schema=feature_schema,
+                )
+            )
+            region = slice(rows, rows + count)
+            for name, array in label_arrays.items():
+                column = batch.column(name)
+                if column.null_count:
+                    raise ValueError(f"Column {name!r} has missing values")
+                array.resize((rows + count,))
+                array[region] = column.to_numpy(zero_copy_only=False)
+            for name, (array, fill) in value_arrays.items():
+                column = batch.column(name)
+                flat = (
+                    column.storage.flatten()
+                    if isinstance(column.type, pyarrow.FixedShapeTensorType)
+                    else column
+                )
+                data = flat.fill_null(pyarrow.scalar(fill, flat.type)).to_numpy(
+                    zero_copy_only=False
+                )
+                array.resize((rows + count, *array.shape[1:]))
+                array[region] = data.reshape(count, *array.shape[1:])
+            rows += count
+        writer.add_key_value_metadata(
+            {
+                PAIRED_KEY: json.dumps(
+                    {"zarr": _relative(zarr_path, path.parent), "rows": rows}
+                )
+            }
+        )
+    group.attrs[PAIRED_KEY] = {
+        "geoparquet": _relative(path, zarr_path.parent),
+        "rows": rows,
+    }
+    with warnings.catch_warnings():
+        # zarr warns that consolidated metadata is not yet in the Zarr 3
+        # spec; xarray reads it, and warns if it is missing
+        warnings.simplefilter("ignore", category=UserWarning)
+        zarr.consolidate_metadata(zarr_path)
+    return rows
+
+
+def read_split_dataset(path, zarr_path=None):
+    """Read a GeoParquet file and Zarr store written by write_split_dataset
+
+    Returns the pieces, as a GeoDataFrame, and their values, as a lazily
+    loaded :class:`xarray.Dataset`, row-aligned along ``split``. The store
+    is found from the file's record of it, unless ``zarr_path`` is given.
+    Raises a ValueError if the two do not record each other, or hold
+    different numbers of pieces.
+    """
+    path = Path(path)
+    metadata = pyarrow.parquet.read_metadata(path)
+    encoded = (metadata.metadata or {}).get(PAIRED_KEY.encode())
+    if encoded is None:
+        raise ValueError(f"{path} was not written with a paired Zarr store")
+    paired = json.loads(encoded)
+    zarr_path = path.parent / paired["zarr"] if zarr_path is None else Path(zarr_path)
+    dataset = xarray.open_zarr(zarr_path)
+    recorded = dataset.attrs.get(PAIRED_KEY, {})
+    partner = zarr_path.parent / recorded.get("geoparquet", "")
+    if not partner.exists() or not partner.samefile(path):
+        raise ValueError(f"{zarr_path} was not written with {path}")
+    counts = {
+        metadata.num_rows,
+        paired["rows"],
+        recorded.get("rows"),
+        dataset.sizes["split"],
+    }
+    if len(counts) != 1:
+        raise ValueError(
+            f"{path} and {zarr_path} hold different numbers of pieces: "
+            f"{metadata.num_rows} and {dataset.sizes['split']}"
+        )
+    return geopandas.read_parquet(path), dataset
+
+
+def _relative(target: Path, start: Path) -> str:
+    return Path(os.path.relpath(target.resolve(), start.resolve())).as_posix()
+
+
+def _numpy_dtype(arrow_type) -> numpy.dtype | type:
+    if pyarrow.types.is_string(arrow_type) or pyarrow.types.is_large_string(arrow_type):
+        return str
+    if pyarrow.types.is_dictionary(arrow_type):
+        return _numpy_dtype(arrow_type.value_type)
+    return numpy.dtype(arrow_type.to_pandas_dtype())
+
+
+def _json_label(label):
+    label = numpy.asarray(label)
+    if label.dtype.kind == "M":
+        return str(numpy.datetime_as_string(label))
+    return label.item()
+
+
+def _write_labels(group, dim, labels):
+    """A dimension coordinate, with CF units for datetimes"""
+    labels = numpy.asarray(labels)
+    attrs = {}
+    if labels.dtype.kind == "M":
+        labels = labels.astype("datetime64[ns]").astype("int64")
+        attrs = {
+            "units": "nanoseconds since 1970-01-01",
+            "calendar": "proleptic_gregorian",
+        }
+    elif labels.dtype.kind in "OU":
+        labels = labels.astype(str)
+    array = group.create_array(
+        dim,
+        shape=labels.shape,
+        chunks=labels.shape,
+        dtype=str if labels.dtype.kind == "U" else labels.dtype,
+        dimension_names=[dim],
+    )
+    array[:] = labels
+    array.attrs.update(attrs)
