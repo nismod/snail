@@ -1,6 +1,8 @@
 import json
 import logging
 import os
+import queue
+import threading
 import warnings
 from contextlib import contextmanager
 from os import PathLike
@@ -354,6 +356,9 @@ def write_split_dataset(
 
     Each file records the other's path, relative to its own directory, and
     the number of pieces. :func:`read_split_dataset` checks that they match.
+
+    The next batch is read from ``pieces`` in a thread while one is written,
+    so that an overlay's reads continue while its results are written.
     """
 
     reader = arrow_reader(pieces)
@@ -442,8 +447,12 @@ def write_split_dataset(
         pyarrow.schema(features, metadata=schema.metadata)
     )
     rows = 0
-    with pyarrow.parquet.ParquetWriter(path, feature_schema) as writer:
-        for batch in reader:
+    # read the next batch, overlaying it, while this one is written
+    with (
+        _read_ahead(reader) as batches,
+        pyarrow.parquet.ParquetWriter(path, feature_schema) as writer,
+    ):
+        for batch in batches:
             count = batch.num_rows
             if count == 0:
                 continue
@@ -525,6 +534,53 @@ def read_split_dataset(path, zarr_path=None):
             f"{metadata.num_rows} and {dataset.sizes['split']}"
         )
     return geopandas.read_parquet(path), dataset
+
+
+@contextmanager
+def _read_ahead(reader, depth: int = 1):
+    """Iterate over a reader's batches, reading ahead in a thread
+
+    Up to ``depth`` batches wait, read, while the caller works on the last
+    one. An error reading is raised in the caller. On leaving the context,
+    the thread finishes the batch it is reading, if any, and stops.
+    """
+    ready = queue.Queue(maxsize=depth)
+    stop = threading.Event()
+    finished = object()
+
+    def put(item) -> bool:
+        while not stop.is_set():
+            try:
+                ready.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                pass
+        return False
+
+    def read():
+        try:
+            for batch in reader:
+                if not put(batch):
+                    return
+        # anything escaping would leave the caller waiting: raise it there
+        except BaseException as error:  # noqa: BLE001
+            put(error)
+        else:
+            put(finished)
+
+    def batches():
+        while (item := ready.get()) is not finished:
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+    thread = threading.Thread(target=read, name="snail-read-ahead", daemon=True)
+    thread.start()
+    try:
+        yield batches()
+    finally:
+        stop.set()
+        thread.join()
 
 
 def _relative(target: Path, start: Path) -> str:

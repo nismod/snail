@@ -1,5 +1,7 @@
 """Paired GeoParquet + Zarr output of an overlay"""
 
+import threading
+
 import geopandas as gpd
 import numpy as np
 import pandas as pd
@@ -246,3 +248,51 @@ def test_missing_id_column_is_a_cli_error(tmp_path, two_band_raster, lines_over_
                 *("--id-column", "asset"),
             ]
         )
+
+
+def _batches_then(batches, error, read):
+    """A stream of the batches, which then fails, counting batches read"""
+
+    def generate():
+        for batch in batches:
+            read.append(batch)
+            yield batch
+        if error is not None:
+            raise error
+
+    return pa.RecordBatchReader.from_batches(batches[0].schema, generate())
+
+
+def _read_ahead_running():
+    return any(thread.name == "snail-read-ahead" for thread in threading.enumerate())
+
+
+def test_error_reading_reaches_the_caller(tmp_path, assets):
+    batches = list(_stream(assets, _cube(), batch_size=1))
+    pieces = _batches_then(batches, RuntimeError("raster unreadable"), [])
+
+    with pytest.raises(RuntimeError, match="raster unreadable"):
+        write_split_dataset(
+            pieces, tmp_path / "p.parquet", tmp_path / "p.zarr", id_column="asset"
+        )
+    assert not _read_ahead_running()
+
+
+def test_error_writing_stops_reading_ahead(tmp_path, assets):
+    first = next(iter(_stream(assets.iloc[:1], _cube())))
+    # a missing label fails the write of the first batch
+    broken = first.set_column(
+        first.schema.get_field_index("asset"),
+        "asset",
+        pa.nulls(first.num_rows, pa.string()),
+    )
+    read = []
+    pieces = _batches_then([broken] + [first] * 20, None, read)
+
+    with pytest.raises(ValueError, match="'asset' has missing values"):
+        write_split_dataset(
+            pieces, tmp_path / "p.parquet", tmp_path / "p.zarr", id_column="asset"
+        )
+    assert not _read_ahead_running()
+    # the thread stopped reading: one batch written, one waiting, one read
+    assert len(read) <= 3
