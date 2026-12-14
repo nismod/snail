@@ -14,12 +14,9 @@ from snail.io import (
     read_raster_metadata,
     write_feature_batches,
 )
-from snail.overlay import (
-    iter_overlay_raster_batches,
-    iter_overlay_rasters_batches,
-    iter_split_features_batches,
-    parse_bands,
-)
+from snail.overlay import overlay
+from snail.overlay import split as split_along
+from snail.sampling import parse_bands, raster_key
 
 # Module-level logger
 logger = logging.getLogger(__name__)
@@ -258,19 +255,17 @@ def split(args):
                 layer_grid = grid
 
             if args.attribute and args.raster:
-                splits = iter_overlay_raster_batches(
+                key = raster_key(args.raster) if args.column is None else args.column
+                splits = overlay(
                     features,
-                    args.raster,
+                    {key: args.raster},
                     bands=args.band,
-                    column=args.column,
                     max_raster_memory_mb=args.max_raster_memory_mb,
-                    split_batch_size=args.batch_size,
+                    batch_size=args.batch_size,
                     threads=args.threads,
                 )
             else:
-                splits = iter_split_features_batches(
-                    features, layer_grid, split_batch_size=args.batch_size
-                )
+                splits = split_along(features, layer_grid, batch_size=args.batch_size)
 
             write_feature_batches(
                 splits, args.output, layer=layer if args.all_layers else None
@@ -329,11 +324,11 @@ def _process_layer(
 
     with open_feature_batches(vector_path, layer, batch_size) as features:
         logger.info("Features CRS %s", arrow_crs(features.schema))
-        with_data = iter_overlay_rasters_batches(
+        with_data = overlay(
             features,
             rasters,
             max_raster_memory_mb=max_raster_memory_mb,
-            split_batch_size=batch_size,
+            batch_size=batch_size,
             threads=threads,
         )
         write_feature_batches(with_data, vector_layer.output_path)

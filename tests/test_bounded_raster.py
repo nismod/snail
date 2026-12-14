@@ -14,7 +14,7 @@ from rasterio.windows import Window
 from shapely.geometry import Point
 
 from snail.intersection import read_raster_values_for_splits
-from snail.overlay import overlay_raster
+from snail.overlay import overlay
 
 
 class RecordingRaster:
@@ -279,7 +279,7 @@ def test_sparse_bigtiff_attributes_distant_values_with_bounded_reads(tmp_path):
     )
     with rasterio.open(path) as dataset:
         guarded = GuardedDataset(dataset, max_bytes=1024 * 1024)
-        attributed = overlay_raster(points, guarded, bands=[1], max_raster_memory_mb=1)
+        attributed = overlay(points, guarded, bands=[1], max_raster_memory_mb=1)
 
     assert attributed["huge"].tolist() == expected
     assert attributed["huge"].dtype == np.dtype("uint8")

@@ -44,31 +44,35 @@ If all worked okay, you should be able to run python and import snail:
 
 ## Using snail as a Python library
 
-The high-level `snail.overlay_raster` and `snail.overlay_rasters` functions
-split vector features (points, lines or polygons) along the cells of a raster
-grid and attribute the raster cell values to each split feature:
+`snail.overlay` splits vector features (points, lines or polygons) along the
+cells of a raster grid and attributes the raster cell values to each split
+feature:
 
 ```python
 >>> import geopandas
 >>> import snail
 
 >>> features = geopandas.read_file("lines.geojson")
->>> splits = snail.overlay_raster(features, "gridded_data.tif")
+>>> splits = snail.overlay(features, "gridded_data.tif")
 >>> splits.to_file("split_lines_with_raster_values.gpkg")
 ```
+
+`snail.split(features, grid)` splits features along a `snail.GridDefinition`
+without reading any raster values.
 
 The result contains one row per piece of a feature (each feature is split
 wherever it crosses a raster cell boundary), with the input feature
 attributes, a `split_id` numbering each feature's pieces from zero, the
 piece's cell in columns `cell_i_0` and `cell_j_0` (-1 outside the raster), and
-the raster's values. Values from a single-band raster, or a single band
-selected with `bands`, are attributed under the raster filename stem (e.g.
-`gridded_data`) or the name given as `column`; values from several bands are
-attributed under `"{column}_band_{n}"` for each band `n`:
+the raster's values. Each piece keeps its feature's index label. Values from a
+single-band raster, or a single band selected with `bands`, are attributed
+under the raster's key: its filename stem (e.g. `gridded_data`), or the key
+given in a dict of `{key: raster}`; values from several bands are attributed
+under `"{key}_band_{n}"` for each band `n`:
 
 ```python
->>> splits = snail.overlay_raster(
-...     features, "gridded_data.tif", bands=[1, 2], column="depth"
+>>> splits = snail.overlay(
+...     features, {"depth": "gridded_data.tif"}, bands=[1, 2]
 ... )
 >>> splits.columns
 Index([..., 'split_id', 'cell_i_0', 'cell_j_0', 'depth_band_1', 'depth_band_2'], dtype='object')
@@ -96,12 +100,12 @@ buffers across threads (256 MiB by default), and `threads` to tune the number of
 threads. Cells holding a raster's nodata value (or NaN, in a DataArray) are
 attributed as null (NaN in a GeoDataFrame) unless you pass `nodata="keep"`.
 
-`snail.overlay_rasters` intersects all features with all rasters in one call,
-splitting on each distinct grid and attributing one column per raster band.
-Pass a list of raster paths, or a `pandas.DataFrame` with columns `path`
-(required), `bands` (optional band numbers, e.g. `"1,2,3"`, defaulting to all
-bands) and `key` (optional output column name, defaulting to the raster
-filename stem):
+`snail.overlay` intersects all features with several rasters in one call,
+splitting on each distinct grid once. Pass a list of rasters, a dict of
+`{key: raster}`, an xarray Dataset (one raster per variable), or a
+`pandas.DataFrame` with columns `path` (required), `bands` (optional band
+numbers, e.g. `"1,2,3"`, defaulting to all bands) and `key` (optional output
+column name, defaulting to the raster filename stem):
 
 ```python
 >>> import pandas
@@ -109,12 +113,18 @@ filename stem):
 ...     "path": ["flood_rp100.tif", "flood_rp1000.tif"],
 ...     "key": ["rp100", "rp1000"],
 ... })
->>> splits = snail.overlay_rasters(features, rasters)
+>>> splits = snail.overlay(features, rasters)
 ```
 
-Lower-level building blocks (grid definitions, splitting, cell indexing,
-value lookup) are available in `snail.intersection`, and helpers for reading
-and writing files in `snail.io`.
+Given an Arrow stream (a `pyarrow.RecordBatchReader` or Table) or a path to a
+vector file instead of a GeoDataFrame, `snail.split` and `snail.overlay`
+return a `pyarrow.RecordBatchReader`, which splits and reads only as its
+batches are read. In a stream, each raster's values are one column, named by
+its key: a `fixed_shape_tensor` column if the raster has dimensions other than
+its spatial ones, with the labels along each in the field metadata.
+
+`overlay_raster`, `overlay_rasters` and `split_features`, and the v0.6 helpers
+in `snail.intersection`, are now deprecated and will be removed in v0.8.
 
 ## Using the `snail` command
 
@@ -152,13 +162,6 @@ The command-line workflows also stream vector features, split pieces and output
 in Arrow batches; use `--batch-size` to tune the number of rows targeted in each
 batch. A single feature and all of its pieces stay together, so one unusually
 large feature may exceed that target.
-
-For library callers, `iter_split_features_batches`,
-`iter_overlay_raster_batches` and `iter_overlay_rasters_batches` accept an
-Arrow table or record-batch stream and return a one-shot
-`pyarrow.RecordBatchReader`. The existing `split_features`, `overlay_raster`
-and `overlay_rasters` functions remain convenient materialising wrappers that
-return GeoDataFrames.
 
 Input features can be any vector format readable by geopandas (GeoPackage,
 Shapefile, GeoJSON, GeoParquet...), and the output format is picked from the

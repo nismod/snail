@@ -10,8 +10,10 @@ import pyarrow
 import pyproj
 import rasterio
 import rioxarray  # noqa: F401  # register the xarray .rio accessor
+import shapely
 import xarray
 
+from snail._deprecation import deprecated
 from snail.core.intersections import (
     split_geometries as split_geometries_core,
 )
@@ -189,7 +191,7 @@ def _no_pieces():
     )
 
 
-def _splits_frame(features, geometry, parent, split_id,  cell_i, cell_j, grid):
+def _splits_frame(features, geometry, parent, split_id, cell_i, cell_j, grid):
     """Assemble split pieces back into a frame beside their parent features
 
     Each piece carries the attributes of the feature it came from, and a
@@ -384,7 +386,7 @@ class GridDefinition:
         )
 
 
-def split_linestrings(
+def _split_linestrings(
     linestring_features: geopandas.GeoDataFrame,
     grid: GridDefinition,
     bounded=False,
@@ -413,7 +415,7 @@ def split_linestrings(
     """
     if (linestring_features.geometry.geom_type == "MultiLineString").any():
         # only the WKB split takes multi-part geometries
-        return split_geometries(linestring_features, grid, bounded=bounded)
+        return _split_geometries(linestring_features, grid, bounded=bounded)
     # split every feature in one call
     geometry, parent, split_id, cell_i, cell_j = _split(
         split_linestrings_core,
@@ -422,23 +424,27 @@ def split_linestrings(
         bounded=bounded,
     )
     logger.info(f"Split {len(linestring_features)} edges into {len(geometry)} pieces")
-    return _splits_frame(linestring_features, geometry, parent, split_id,  cell_i, cell_j, grid)
+    return _splits_frame(
+        linestring_features, geometry, parent, split_id, cell_i, cell_j, grid
+    )
 
 
-def split_polygons(
+def _split_polygons(
     polygon_features: geopandas.GeoDataFrame, grid: GridDefinition
 ) -> geopandas.GeoDataFrame:
     """Split polygons along a grid using the bounded C++ splitter."""
     # split every feature in one call: crossing into the extension per
     # feature costs far more than the splitting itself
-    geometry, parent, split_id,  cell_i, cell_j = _split(
+    geometry, parent, split_id, cell_i, cell_j = _split(
         split_polygons_core, polygon_features.geometry, grid
     )
     logger.info(f"Split {len(polygon_features)} features into {len(geometry)} pieces")
-    return _splits_frame(polygon_features, geometry, parent, split_id,  cell_i, cell_j, grid)
+    return _splits_frame(
+        polygon_features, geometry, parent, split_id, cell_i, cell_j, grid
+    )
 
 
-def split_geometries(
+def _split_geometries(
     features: geopandas.GeoDataFrame,
     grid: GridDefinition,
     bounded=False,
@@ -482,7 +488,7 @@ def split_geometries(
         bounded=bounded,
     )
     logger.info(f"Split {len(features)} features into {len(geometry)} pieces")
-    return _splits_frame(features, geometry, parent, split_id,  cell_i, cell_j, grid)
+    return _splits_frame(features, geometry, parent, split_id, cell_i, cell_j, grid)
 
 
 def read_raster_values_for_splits(
@@ -625,3 +631,168 @@ def aggregate_values_to_grid(
     result[(rows, cols)] = vals
 
     return result
+
+
+# -- Deprecated in 0.7 -------------------------------------------------------
+#
+# The 0.6 functions for splitting a GeoDataFrame, and the helpers of its
+# materialised overlay, kept for one release. :func:`snail.split` and
+# :func:`snail.overlay` replace them.
+
+
+def split_linestrings(linestring_features, grid, bounded=False):
+    """Deprecated: use :func:`snail.split`
+
+    Splits as :func:`snail.split`, but keeps the pieces in the grid's CRS,
+    and names their cell columns "cell_i" and "cell_j".
+    """
+    deprecated("snail.intersection.split_linestrings", "snail.split")
+    return _split_linestrings(linestring_features, grid, bounded=bounded)
+
+
+def split_polygons(polygon_features, grid):
+    """Deprecated: use :func:`snail.split`, as :func:`split_linestrings`"""
+    deprecated("snail.intersection.split_polygons", "snail.split")
+    return _split_polygons(polygon_features, grid)
+
+
+def split_polygons_experimental(polygon_features, grid):
+    """Deprecated: use :func:`snail.split`, as :func:`split_linestrings`"""
+    deprecated("snail.intersection.split_polygons_experimental", "snail.split")
+    return _split_polygons(polygon_features, grid)
+
+
+def split_geometries(features, grid, bounded=False):
+    """Deprecated: use :func:`snail.split`, as :func:`split_linestrings`"""
+    deprecated("snail.intersection.split_geometries", "snail.split")
+    return _split_geometries(features, grid, bounded=bounded)
+
+
+def split_points(points, _grid):
+    """Deprecated: points need no splitting; :func:`snail.split` takes them"""
+    deprecated("snail.intersection.split_points", "snail.split")
+    return points
+
+
+def prepare_points(features):
+    """Deprecated: :func:`snail.split` takes multi-part geometries"""
+    deprecated("snail.intersection.prepare_points", "snail.split")
+    return features.explode(ignore_index=True)
+
+
+def prepare_linestrings(features):
+    """Deprecated: :func:`snail.split` takes multi-part geometries
+
+    Merges the parts of each MultiLineString where they join, then gives
+    each part a row of its own, resetting the index.
+    """
+    deprecated("snail.intersection.prepare_linestrings", "snail.split")
+    features.geometry = shapely.line_merge(features.geometry.values)
+    return features.explode(ignore_index=True)
+
+
+def prepare_polygons(features):
+    """Deprecated: :func:`snail.split` takes multi-part geometries"""
+    deprecated("snail.intersection.prepare_polygons", "snail.split")
+    return features.explode(ignore_index=True)
+
+
+def generate_grid_boxes(grid):
+    """Deprecated: a box polygon for each cell of a grid"""
+    deprecated("snail.intersection.generate_grid_boxes", "shapely.box")
+    a, b, c, d, e, f = grid.transform[:6]
+    j, i = numpy.divmod(numpy.arange(grid.width * grid.height), grid.width)
+    x = [i * a + j * b + c, (i + 1) * a + (j + 1) * b + c]
+    y = [i * d + j * e + f, (i + 1) * d + (j + 1) * e + f]
+    return geopandas.GeoDataFrame(
+        geometry=shapely.box(
+            numpy.minimum(*x), numpy.minimum(*y), numpy.maximum(*x), numpy.maximum(*y)
+        ),
+        crs=grid.crs,
+    )
+
+
+def split_features_for_rasters(features, grids, split_func=None, index_prefix=""):
+    """Deprecated: use :func:`snail.split`, which splits on several grids
+
+    As in 0.6, the cells are in columns "i_{n}" and "j_{n}". ``split_func``
+    is ignored: every geometry type is split.
+    """
+    deprecated("snail.intersection.split_features_for_rasters", "snail.split")
+    from snail.overlay import split
+
+    return split(features, grids, index_prefix=index_prefix)
+
+
+def get_raster_values_for_splits(
+    splits, data, index_i="index_i", index_j="index_j"
+) -> pandas.Series:
+    """Deprecated: use :func:`snail.sampling.sample_cells`
+
+    The value of a 2D numpy, dask or xarray raster in each split's cell, as
+    in 0.6: nodata values are passed through, and cells outside the raster
+    are NaN.
+    """
+    deprecated(
+        "snail.intersection.get_raster_values_for_splits",
+        "snail.sampling.sample_cells",
+    )
+    from snail.sampling import sample_cells
+
+    if isinstance(data, xarray.DataArray):
+        data = data.data
+    values = sample_cells(data, splits[index_i], splits[index_j], nodata="keep").values
+    if numpy.ma.getmaskarray(values).any():
+        values = values.astype(numpy.result_type(values.dtype, numpy.float32))
+        values = values.filled(numpy.nan)
+    return pandas.Series(numpy.ma.getdata(values), index=splits.index)
+
+
+def _midpoint_cells(geometries, grid) -> tuple[numpy.ndarray, numpy.ndarray]:
+    """Cell (i, j) of the bounding-box midpoint of each geometry, as in 0.6
+
+    The midpoint is nudged by machine epsilon, as the C++
+    ``get_cell_indices`` did. Cells outside the grid, and empty or missing
+    geometries, are (-1, -1).
+    """
+    bounds = shapely.bounds(numpy.asarray(geometries))
+    epsilon = numpy.finfo(numpy.float64).eps
+    x = (bounds[:, 2] + bounds[:, 0]) * 0.5 + epsilon
+    y = (bounds[:, 3] + bounds[:, 1]) * 0.5 + epsilon
+    a, b, c, d, e, f = (float(v) for v in grid.transform[:6])
+    ideterminant = 1 / (a * e - b * d)
+    inverse_a, inverse_b = e * ideterminant, -b * ideterminant
+    inverse_d, inverse_e = -d * ideterminant, a * ideterminant
+    inverse_c = -c * inverse_a - f * inverse_b
+    inverse_f = -c * inverse_d - f * inverse_e
+    with numpy.errstate(invalid="ignore"):
+        col = numpy.floor(x * inverse_a + y * inverse_b + inverse_c)
+        row = numpy.floor(x * inverse_d + y * inverse_e + inverse_f)
+    outside = ~(
+        numpy.isfinite(col)
+        & numpy.isfinite(row)
+        & (col >= 0)
+        & (row >= 0)
+        & (col < grid.width)
+        & (row < grid.height)
+    )
+    i = numpy.where(outside, -1, numpy.nan_to_num(col)).astype(numpy.int64)
+    j = numpy.where(outside, -1, numpy.nan_to_num(row)).astype(numpy.int64)
+    return i, j
+
+
+def apply_indices(features, grid, index_i="index_i", index_j="index_j"):
+    """Deprecated: :func:`snail.split` gives each piece its cell"""
+    deprecated("snail.intersection.apply_indices", "snail.split")
+    i, j = _midpoint_cells(features.geometry.values, grid)
+    indexed = features.copy()
+    indexed[index_i] = i
+    indexed[index_j] = j
+    return indexed
+
+
+def get_indices(geom, grid, index_i="index_i", index_j="index_j") -> pandas.Series:
+    """Deprecated: :func:`snail.split` gives each piece its cell"""
+    deprecated("snail.intersection.get_indices", "snail.split")
+    i, j = _midpoint_cells([geom], grid)
+    return pandas.Series(index=(index_i, index_j), data=[i[0], j[0]])

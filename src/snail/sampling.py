@@ -12,17 +12,15 @@ than the memory budget, and reads them in a thread pool that lives as long
 as the sampler, with one open dataset per thread for each raster.
 """
 
-import datetime
 import logging
 import math
 import os
-import re
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from itertools import pairwise, product
+from itertools import pairwise
 from pathlib import Path
 
 import dask.array
@@ -370,36 +368,6 @@ def sample_cells(
         nodata=nodata,
     ) as sampler:
         return sampler.sample(i, j)[sampler.keys[0]]
-
-
-def flat_names(key: str, dims: tuple[str, ...], coords: dict) -> list[str]:
-    """A name for each element of a raster's values, in C order
-
-    ``{key}`` for a scalar, else ``{key}_{dim}_{value}`` for each dimension
-    in turn: ``depth_band_2``, ``depth_rp_100_epoch_2050``. Integers are
-    written as they are, floats in their shortest round-trip form, dates in
-    ISO form (with the time only if it is not midnight), and strings with
-    characters other than letters, digits, ``.``, ``_`` and ``-`` replaced
-    by ``-``. Nothing parses these names back: the labels are in ``coords``.
-    """
-    labels = [[f"{dim}_{_format_label(v)}" for v in coords[dim]] for dim in dims]
-    return ["_".join((key, *combination)) for combination in product(*labels)]
-
-
-def _format_label(value) -> str:
-    if isinstance(value, (numpy.datetime64, datetime.datetime, datetime.date)):
-        timestamp = pandas.Timestamp(value)
-        if timestamp == timestamp.normalize():
-            return timestamp.date().isoformat()
-        return timestamp.isoformat()
-    if isinstance(value, (bool, numpy.bool_)):
-        return str(bool(value))
-    if isinstance(value, (int, numpy.integer)):
-        return str(int(value))
-    if isinstance(value, (float, numpy.floating)):
-        value = float(value)
-        return str(int(value)) if value.is_integer() else repr(value)
-    return re.sub(r"[^A-Za-z0-9._-]", "-", str(value))
 
 
 def _describe(raster, key, bands=None):

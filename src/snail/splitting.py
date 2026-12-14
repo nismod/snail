@@ -240,8 +240,9 @@ def number_runs(feature, carry):
 class _Splitter:
     """Cuts a WKB array along each grid in turn"""
 
-    def __init__(self, grids, batch_size):
+    def __init__(self, grids, batch_size, bounded=False):
         self.grids = grids
+        self.bounded = bounded
         self.grid_crs = [
             None if grid.crs is None else pyproj.CRS.from_user_input(grid.crs)
             for grid in grids
@@ -267,6 +268,7 @@ class _Splitter:
             nrows=grid.height,
             ncols=grid.width,
             transform=grid.transform,
+            bounded=self.bounded,
             max_output_rows=self.batch_size,
         )
         for pieces in pyarrow.RecordBatchReader.from_stream(stream):
@@ -308,6 +310,7 @@ def split_stream(
     *,
     index_prefix: str = INDEX_PREFIX,
     split_batch_size: int = STREAM_BATCH_SIZE,
+    bounded: bool = False,
 ) -> pyarrow.RecordBatchReader:
     """Split a stream of features along every grid, lazily
 
@@ -316,6 +319,9 @@ def split_stream(
     ``split_id``, its number among its feature's pieces, and
     ``{index_prefix}i_{n}`` and ``{index_prefix}j_{n}``, its cell on the nth
     grid, or -1 for both outside that grid. Null geometries are dropped.
+
+    With ``bounded=True``, lines are cut only within a grid: a part outside
+    it is left whole, not cut at every gridline it would cross.
     """
     if split_batch_size <= 0:
         raise ValueError("split_batch_size must be positive")
@@ -327,7 +333,7 @@ def split_stream(
     index_names = [index_columns(index_prefix, n) for n in range(len(grids))]
     output_schema = split_schema(source.schema, index_names)
     source_crs = _field_crs(field)
-    splitter = _Splitter(grids, split_batch_size)
+    splitter = _Splitter(grids, split_batch_size, bounded)
 
     def batches():
         for batch in source:

@@ -17,9 +17,15 @@ from snail.core.intersections import split_linestring as core_split_linestring
 from snail.intersection import (
     GridDefinition,
     aggregate_values_to_grid,
-    split_geometries,
-    split_linestrings,
-    split_polygons,
+)
+from snail.intersection import (
+    _split_geometries as split_geometries,
+)
+from snail.intersection import (
+    _split_linestrings as split_linestrings,
+)
+from snail.intersection import (
+    _split_polygons as split_polygons,
 )
 
 

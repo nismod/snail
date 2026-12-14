@@ -119,13 +119,11 @@ Or, to read the whole stream into memory, use
 High-level streaming overlay
 ----------------------------
 
-The high-level :func:`snail.iter_split_features_batches`,
-:func:`snail.iter_overlay_raster_batches` and
-:func:`snail.iter_overlay_rasters_batches` functions accept Arrow tables or
-record-batch streams and return a :class:`pyarrow.RecordBatchReader`. They
-preserve attributes while splitting and attribute raster windows once per
-result batch. The corresponding non-``iter`` functions consume the reader and
-return a materialised GeoDataFrame.
+The high-level :func:`snail.split` and :func:`snail.overlay` functions accept
+Arrow tables or record-batch streams (or a path to a vector file) and return a
+:class:`pyarrow.RecordBatchReader`. They preserve attributes while splitting
+and attribute raster windows once per result batch. Given a GeoDataFrame, they
+consume the stream and return a GeoDataFrame.
 
 Native splitting targets a bounded number of output rows while keeping every
 feature's pieces together. Consequently the bound is the configured target

@@ -12,15 +12,15 @@ from shapely.geometry import Point
 
 import snail.sampling
 from snail.intersection import GridDefinition
-from snail.overlay import overlay_raster
+from snail.overlay import overlay
 from snail.sampling import (
     GDAL_CACHE_MB,
     RasterSampler,
     Sample,
     default_threads,
-    flat_names,
     sample_cells,
 )
+from snail.tensors import flat_names
 
 
 def _write(path, data, *, nodata=None, block=64, transform=None, crs="EPSG:4326"):
@@ -156,8 +156,8 @@ def test_overlay_attributes_nodata_as_null(tmp_path):
         geometry=[Point(0.5, 0.5), Point(1.5, 0.5)], crs="EPSG:4326"
     )
 
-    result = overlay_raster(points, path)
-    kept = overlay_raster(points, path, nodata="keep")
+    result = overlay(points, path)
+    kept = overlay(points, path, nodata="keep")
 
     assert result["depth"].iloc[0] == 1.5
     assert np.isnan(result["depth"].iloc[1])
@@ -394,7 +394,7 @@ def test_flat_names_label_each_element():
 def test_overlay_attributes_each_element_of_an_array_raster():
     points = gpd.GeoDataFrame(geometry=[Point(1.5, 1.5)], crs="EPSG:4326")
 
-    result = overlay_raster(points, _cube())
+    result = overlay(points, _cube())
 
     assert "depth_epoch_2050_rp_1000" in result.columns
     assert result["depth_epoch_2050_rp_1000"].item() == _cube().values[1, 2, 1, 1]

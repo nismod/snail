@@ -2,21 +2,18 @@
 
 from importlib.metadata import PackageNotFoundError, version
 
-# Import things to define what is accessible directly on snail, when a client
-# writes::
-#   from snail import Something
-# e.g. uncomment:
-# from snail.network import Network
 from snail import damage_library
 from snail.damages import DirectDamageResult, calculate_direct_damages
+from snail.intersection import GridDefinition
+from snail.io import read_features, write_features
 from snail.overlay import (
-    iter_overlay_raster_batches,
-    iter_overlay_rasters_batches,
-    iter_split_features_batches,
+    overlay,
     overlay_raster,
     overlay_rasters,
+    split,
     split_features,
 )
+from snail.sampling import RasterSampler, sample_cells
 
 try:
     __version__ = version("nismod-snail")
@@ -24,16 +21,19 @@ except PackageNotFoundError:
     __version__ = "unknown"
 
 
-# Define what should be imported as * when a client writes::
-#   from snail import *
+# overlay_raster, overlay_rasters and split_features are deprecated in 0.7
 __all__ = [
     "DirectDamageResult",
+    "GridDefinition",
+    "RasterSampler",
     "calculate_direct_damages",
     "damage_library",
-    "iter_overlay_raster_batches",
-    "iter_overlay_rasters_batches",
-    "iter_split_features_batches",
+    "overlay",
     "overlay_raster",
     "overlay_rasters",
+    "read_features",
+    "sample_cells",
+    "split",
     "split_features",
+    "write_features",
 ]

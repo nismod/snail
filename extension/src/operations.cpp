@@ -15,72 +15,39 @@ namespace snail::operations {
 using geometry::Coord;
 using geometry::Ring;
 
-
-/// Does any part of a straight line segment intersect the grid extent, either
-/// partially (i.e. crossing one or more of bounding box lines) or entirely.
-bool segmentIntersectsGridBounds(const geometry::Line &line, const grid::Grid &raster) {
-  // If either endpoint or both falls within the grid extent, the line segment
-  // intersects
-  auto xy0 = line.start;
-  auto xy1 = line.end;
-  if (pointInBounds(xy0, raster) || pointInBounds(xy1, raster)) {
+/// Does any part of a segment, in grid coordinates, touch the grid's extent,
+/// [0, width] x [0, height]? Clips the segment to the extent, as in the
+/// Liang-Barsky algorithm: it touches if anything is left.
+static bool segmentTouchesExtent(const Coord a, const Coord b, const double width, const double height) {
+  double t0 = 0.0;
+  double t1 = 1.0;
+  // keep the part of the segment where p * t <= q
+  auto clip = [&](const double p, const double q) {
+    if (p == 0.0) {
+      return q >= 0.0;
+    }
+    const double t = q / p;
+    if (p < 0.0) {
+      if (t > t1) {
+        return false;
+      }
+      t0 = std::max(t0, t);
+    } else {
+      if (t < t0) {
+        return false;
+      }
+      t1 = std::min(t1, t);
+    }
     return true;
-  }
-
-  // Pick out grid bounding box coordinates
-  auto ll = raster.ll;
-  auto ur = raster.ur;
-  const double xmin = ll.x;
-  const double ymin = ll.y;
-  const double xmax = ur.x;
-  const double ymax = ur.y;
-
-  // Pick out line endpoint coordinates
-  const double x0 = xy0.x;
-  const double y0 = xy0.y;
-  const double x1 = xy1.x;
-  const double y1 = xy1.y;
-  const double line_xmin = std::min(x0, x1);
-  const double line_xmax = std::max(x0, x1);
-  const double line_ymin = std::min(y0, y1);
-  const double line_ymax = std::max(y0, y1);
-
-  auto crosses_x = [&](const double &xtest) {
-    // Does line cross the vertical ray at xtest?
-    if (line_xmin <= xtest && xtest <= line_xmax) {
-      // If line is vertical, does it overlap y range?
-      if (line_xmin == line_xmax) {
-        return std::max(line_ymin, ymin) <= std::min(line_ymax, ymax);
-      }
-      // Else does the crossing point overlap y range?
-      const double ycross = y0 + (xtest - x0) * (y1 - y0) / (x1 - x0);
-      return ymin <= ycross && ycross <= ymax;
-    }
-    return false;
   };
-
-  auto crosses_y = [&](const double &ytest) {
-    // Does line cross the horizontal ray at ytest?
-    if (line_ymin <= ytest && ytest <= line_ymax) {
-      // If line is horizontal, does it overlap x range?
-      if (line_ymin == line_ymax) {
-        return std::max(line_xmin, xmin) <= std::min(line_xmax, xmax);
-      }
-      // Else does the crossing point overlap x range?
-      const double xcross = x0 + (ytest - y0) * (x1 - x0) / (y1 - y0);
-      return xmin <= xcross && xcross <= xmax;
-    }
-    return false;
-  };
-
-  return crosses_x(xmin) || crosses_x(xmax) || crosses_y(ymin) || crosses_y(ymax);
+  const double dx = b.x - a.x;
+  const double dy = b.y - a.y;
+  return clip(-dx, a.x) && clip(dx, width - a.x) && clip(-dy, a.y) && clip(dy, height - a.y);
 }
 
 bool pointInBounds(const geometry::Coord &pt, const grid::Grid &raster) {
-  auto ll = raster.ll;
-  auto ur = raster.ur;
-
-  return pt.x >= ll.x && pt.x <= ur.x && pt.y >= ll.y && pt.y <= ur.y;
+  const Coord g = raster.world_to_grid * pt;
+  return g.x >= 0.0 && g.x <= raster.ncols && g.y >= 0.0 && g.y <= raster.nrows;
 };
 
 using linestr = std::vector<geometry::Coord>;
@@ -1240,10 +1207,11 @@ void splitLineStringGrid(CoordSpan coordinates, const grid::Grid &grid,
   node_source.push_back(line_source.front());
   for (std::size_t i = 0; i + 1 < line.size(); i++) {
     const bool segment_intersects_grid =
-        !bounded || segmentIntersectsGridBounds(
-                        geometry::Line(coordinates[line_source[i]],
-                                       coordinates[line_source[i + 1]]),
-                        grid);
+        // unsnapped, so that a segment passing a hair outside the grid
+        // stays outside it
+        !bounded ||
+        segmentTouchesExtent(grid.world_to_grid * coordinates[line_source[i]],
+                             grid.world_to_grid * coordinates[line_source[i + 1]], grid.ncols, grid.nrows);
     forEachCrossing(line[i], line[i + 1], [&](const Coord crossing) {
       if (segment_intersects_grid &&
           (!bounded || withinGrid(crossing)) && !(nodes.back() == crossing)) {

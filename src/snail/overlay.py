@@ -1,32 +1,42 @@
-"""High-level overlay of raster values onto vector features
+"""Split vector features along raster grids, and attribute raster values
 
-These functions split features along raster grids with
-:mod:`snail.splitting` and attribute raster values to the pieces with
-:mod:`snail.sampling`, a batch at a time. They work for features of any
-geometry type, rasters of any number of bands or other dimensions, and
-implicitly reproject features to a raster's CRS (and back) if they differ.
+:func:`split` cuts features along one or more grids. :func:`overlay` cuts them
+along the grid of every raster, and attributes every raster's values to the
+pieces. Both work a batch at a time: :mod:`snail.splitting` cuts, and
+:mod:`snail.sampling` reads the rasters.
+
+Given a GeoDataFrame, the functions return one.
+
+Given an Arrow stream (a ``RecordBatchReader``, a Table or anything with
+``__arrow_c_stream__``) or a path to a vector file, they return a
+``RecordBatchReader``, which splits and reads as its batches are read, so a
+layer of any size can be processed in bounded memory.
 """
 
 import logging
+import os
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 
 import geopandas
 import numpy
 import pandas
 import pyarrow
+import xarray
 
+from snail._deprecation import deprecated
 from snail.intersection import GridDefinition
+from snail.io import open_feature_batches
 from snail.sampling import (
     RasterSampler,
     _Described,
     default_threads,
     describe_rasters,
-    flat_names,
+    normalise_rasters,
     object_column,
-    parse_bands,  # noqa: F401  # re-exported for the CLI and callers
+    parse_bands,
+    raster_key,
 )
-from snail.sampling import normalise_rasters as _normalise_rasters
-from snail.sampling import raster_key as _raster_key
 from snail.splitting import (
     INDEX_PREFIX,
     STREAM_BATCH_SIZE,
@@ -34,38 +44,261 @@ from snail.splitting import (
     split_stream,
 )
 from snail.splitting import arrow_reader as _arrow_reader
+from snail.tensors import flatten_tensors, value_array, value_field
 
 # Module-level logger
 logger = logging.getLogger(__name__)
 
+#: Column carrying each piece's feature row, so that pieces of a
+#: GeoDataFrame's features can be given their feature's index label
+_ROW = "__snail_row__"
 
-def _sample_arrow_stage(
-    source,
-    samplers,
+
+def split(
+    features,
+    grid: GridDefinition | list[GridDefinition],
     *,
-    threads,
+    bounded: bool = False,
+    index_prefix: str = INDEX_PREFIX,
+    batch_size: int = STREAM_BATCH_SIZE,
 ):
-    """Attribute raster values to each batch of splits, in one pass
+    """Split features along one or more grids
+
+    Each piece lies within one cell of every grid. Features are reprojected
+    to a grid's CRS to be split, if the two differ, and the pieces are in
+    the features' CRS. If either has no CRS, they are taken to share one.
+
+    Parameters
+    ----------
+    features : geopandas.GeoDataFrame | Arrow stream | path
+        Features of any geometry type: points, lines, polygons, multi-part
+        geometries (split part by part) or a mix. An Arrow stream needs one
+        GeoArrow geometry column; a path is read with
+        :func:`snail.io.open_feature_batches`.
+    grid : GridDefinition | list of GridDefinition
+        Grid, or grids, to split along
+    bounded : bool
+        If True, lines are cut only within a grid's extent; a part outside
+        it is left whole. Points and polygons are not affected.
+    index_prefix : str
+        Prefix of the cell index columns (default: "cell_")
+    batch_size : int
+        Rows per batch read from a GeoDataFrame, Table or file, and the
+        target number of pieces per output batch
+
+    Returns
+    -------
+    geopandas.GeoDataFrame | pyarrow.RecordBatchReader
+        A GeoDataFrame for a GeoDataFrame, else a lazy stream. Each piece
+        keeps its feature's columns (and, in a GeoDataFrame, its index
+        label), and gains a "split_id" column numbering its feature's pieces
+        from zero, and its cell on the nth grid in columns "cell_i_{n}" and
+        "cell_j_{n}" (-1 outside the grid).
+    """
+    grids = [grid] if isinstance(grid, GridDefinition) else list(grid)
+
+    def stage(source):
+        return split_stream(
+            source,
+            grids,
+            index_prefix=index_prefix,
+            split_batch_size=batch_size,
+            bounded=bounded,
+        )
+
+    return _apply(features, stage, batch_size)
+
+
+def overlay(
+    features,
+    rasters,
+    *,
+    bands=None,
+    threads: int | None = None,
+    max_raster_memory_mb: float = 256,
+    nodata: str = "null",
+    index_prefix: str = INDEX_PREFIX,
+    batch_size: int = STREAM_BATCH_SIZE,
+):
+    """Split features along the grids of rasters, and attribute their values
+
+    Every feature is split along the grid of every raster (along each
+    distinct grid once), and every piece is attributed every raster's values
+    in the cell it lies in.
+
+    Parameters
+    ----------
+    features : geopandas.GeoDataFrame | Arrow stream | path
+        Features of any geometry type, as for :func:`split`
+    rasters
+        A raster, or several. A raster is a file path or URL, an open
+        rasterio dataset, an xarray DataArray (in memory, or lazily loaded,
+        with or without dask), or a numpy or dask array (sampled, but with no
+        grid to split along). Give several as:
+
+        - a list, keyed by file name stem (or DataArray name);
+        - a dict of ``{key: raster}``;
+        - an xarray Dataset, keyed by variable name;
+        - a DataFrame with a ``path`` column of rasters, and optional
+          ``key`` and ``bands`` columns.
+    bands : optional
+        Labels along the ``band`` dimension to read: band numbers for a
+        raster file, as a list or as text such as ``"1,2"``. Applies to
+        every raster that doesn't select its own, in a ``bands`` column
+        (default: all bands).
+    threads : int, optional
+        Threads reading raster windows (default:
+        :func:`snail.sampling.default_threads`)
+    max_raster_memory_mb : float
+        Total size, in MiB, of the raster read buffers held at once, across
+        all threads. The GDAL block cache is separate, and limited to
+        :data:`snail.sampling.GDAL_CACHE_MB` unless ``GDAL_CACHEMAX`` is set.
+    nodata : {"null", "keep"}
+        Whether cells holding a raster's nodata value (or NaN, in a
+        DataArray) are attributed as null, the default, or as the value read
+    index_prefix : str
+        Prefix of the cell index columns (default: "cell_")
+    batch_size : int
+        Rows per batch read from a GeoDataFrame, Table or file, and the
+        target number of pieces per output batch
+
+    Returns
+    -------
+    geopandas.GeoDataFrame | pyarrow.RecordBatchReader
+        Pieces, as from :func:`split`, with the cell indices of each distinct
+        grid in order of first appearance, and the values of each raster.
+
+        In a stream, each raster's values are one column, named by its key:
+        a plain column for a raster with no dimensions other than its
+        spatial ones (or a single band selected), else a
+        ``fixed_shape_tensor`` column, whose field metadata holds the labels
+        along each dimension (see :mod:`snail.tensors`).
+
+        In a GeoDataFrame, a tensor column is flattened into a column for
+        each element, named ``{key}_{dim}_{label}``: ``depth_band_2``, or
+        ``depth_rp_100_epoch_2050`` (see :func:`snail.tensors.flat_names`).
+
+        Pieces outside a raster, and cells holding nodata, are null (NaN in
+        a GeoDataFrame).
+    """
+    if max_raster_memory_mb <= 0:
+        raise ValueError("max_raster_memory_mb must be positive")
+    threads = default_threads() if threads is None else threads
+
+    # one sampler per distinct grid, numbered in order of first appearance
+    by_grid = {}
+    for source in describe_rasters(_raster_table(rasters, bands)):
+        if source.grid is None:
+            raise ValueError(
+                f"Raster {source.key!r} has no grid to split along: give it a "
+                "transform, as x and y coordinates or GeoZarr spatial: "
+                "attributes, and a CRS"
+            )
+        by_grid.setdefault(source.grid, _Described()).append(source)
+    samplers = {
+        index_columns(index_prefix, grid_number): RasterSampler(
+            sources,
+            threads=threads,
+            max_raster_memory_mb=max_raster_memory_mb,
+            nodata=nodata,
+        )
+        for grid_number, sources in enumerate(by_grid.values())
+    }
+
+    def stage(source):
+        splits = split_stream(
+            source,
+            by_grid.keys(),
+            index_prefix=index_prefix,
+            split_batch_size=batch_size,
+        )
+        return _sample_stage(splits, samplers, threads=threads)
+
+    return _apply(features, stage, batch_size)
+
+
+def _apply(features, stage, batch_size):
+    """Run a stage on features, giving a GeoDataFrame back for a GeoDataFrame"""
+    if isinstance(features, geopandas.GeoDataFrame):
+        table = pyarrow.table(features.to_arrow(index=False, geometry_encoding="WKB"))
+        table = table.append_column(_ROW, pyarrow.array(numpy.arange(len(features))))
+        result = flatten_tensors(stage(_arrow_reader(table, batch_size))).read_all()
+        rows = result.column(_ROW).to_numpy()
+        frame = geopandas.GeoDataFrame.from_arrow(result.drop_columns([_ROW]))
+        frame.index = features.index.take(rows)
+        return frame
+    if isinstance(features, (str, os.PathLike)):
+        features = _read_lazily(features, batch_size)
+    return stage(features)
+
+
+def _read_lazily(path, batch_size) -> pyarrow.RecordBatchReader:
+    """Batches of a vector file, holding it open until they are all read"""
+    opened = open_feature_batches(path, batch_size=batch_size)
+    reader = opened.__enter__()
+
+    def batches():
+        try:
+            yield from reader
+        finally:
+            opened.__exit__(None, None, None)
+
+    return pyarrow.RecordBatchReader.from_batches(reader.schema, batches())
+
+
+def _raster_table(rasters, bands=None) -> pandas.DataFrame:
+    """The rasters table, with a key and band selection for each raster"""
+    if isinstance(rasters, xarray.Dataset):
+        rasters = {name: _variable(rasters, name) for name in rasters.data_vars}
+    if isinstance(rasters, Mapping):
+        rasters = pandas.DataFrame(
+            {"path": object_column(list(rasters.values())), "key": list(rasters)}
+        )
+    table = normalise_rasters(rasters)
+    duplicated = table["key"][table["key"].duplicated()].unique()
+    if len(duplicated):
+        raise ValueError(f"Raster keys must be unique; repeated: {list(duplicated)}")
+    if bands is not None:
+        bands = parse_bands(bands)
+        given = table["bands"] if "bands" in table else [None] * len(table)
+        table["bands"] = object_column([bands if own is None else own for own in given])
+    return table
+
+
+def _variable(dataset: xarray.Dataset, name) -> xarray.DataArray:
+    """A Dataset's variable, with any GeoZarr attributes of the Dataset"""
+    variable = dataset[name]
+    geozarr = {
+        key: value
+        for key, value in dataset.attrs.items()
+        if key.startswith(("spatial:", "proj:")) and key not in variable.attrs
+    }
+    return variable.assign_attrs(geozarr) if geozarr else variable
+
+
+def _sample_stage(source, samplers, *, threads) -> pyarrow.RecordBatchReader:
+    """Attribute raster values to each batch of splits, lazily
 
     ``samplers`` maps the names of each grid's index columns, ``(i, j)``, to
     the :class:`RasterSampler` for the rasters on that grid. Only those
     columns are read from a batch; its other columns pass through untouched.
+    The samplers are opened when the first batch is read, and closed after
+    the last.
     """
     source = _arrow_reader(source)
-    # each element of each raster's values becomes a column, flattened
-    additions = {}
-    for sampler in samplers.values():
-        for raster in sampler.sources:
-            names = flat_names(raster.key, raster.dims, raster.coords)
-            for element, (name, dtype) in enumerate(zip(names, raster.element_dtypes)):
-                additions[name] = (
-                    raster.key,
-                    element,
-                    pyarrow.field(name, pyarrow.from_numpy_dtype(dtype), nullable=True),
-                )
-    fields = [field for field in source.schema if field.name not in additions]
-    fields.extend(field for _, _, field in additions.values())
-    output_schema = pyarrow.schema(fields, metadata=source.schema.metadata)
+    values = {
+        raster.key: value_field(raster.key, raster.dtype, raster.dims, raster.coords)
+        for sampler in samplers.values()
+        for raster in sampler.sources
+    }
+    clashes = set(values) & set(source.schema.names)
+    if clashes:
+        raise ValueError(
+            f"Raster keys {sorted(clashes)} are already feature column names"
+        )
+    schema = pyarrow.schema(
+        [*source.schema, *values.values()], metadata=source.schema.metadata
+    )
 
     def batches():
         pool = ThreadPoolExecutor(threads, "snail-raster")
@@ -81,128 +314,32 @@ def _sample_arrow_stage(
                             batch.column(index_j).to_numpy(zero_copy_only=False),
                         )
                     )
-                arrays = []
-                for field in output_schema:
-                    if field.name not in additions:
-                        arrays.append(batch.column(field.name))
-                        continue
-                    key, element, _ = additions[field.name]
-                    values = samples[key].values.reshape(batch.num_rows, -1)
-                    values = values[:, element]
-                    arrays.append(
-                        pyarrow.array(
-                            numpy.ma.getdata(values).astype(
-                                field.type.to_pandas_dtype(), copy=False
-                            ),
-                            mask=numpy.ma.getmaskarray(values),
-                            type=field.type,
-                        )
-                    )
-                yield pyarrow.RecordBatch.from_arrays(arrays, schema=output_schema)
+                arrays = [
+                    *batch.columns,
+                    *(value_array(samples[key].values, f) for key, f in values.items()),
+                ]
+                yield pyarrow.RecordBatch.from_arrays(arrays, schema=schema)
         finally:
             for sampler in samplers.values():
                 sampler.close()
             pool.shutdown(wait=True)
 
-    return pyarrow.RecordBatchReader.from_batches(output_schema, batches())
+    return pyarrow.RecordBatchReader.from_batches(schema, batches())
 
 
-def iter_split_features_batches(
-    features,
-    grid: GridDefinition,
-    *,
-    split_batch_size: int = STREAM_BATCH_SIZE,
-    index_prefix: str = INDEX_PREFIX,
-) -> pyarrow.RecordBatchReader:
-    """Lazily split an Arrow feature stream and return Arrow result batches.
+# -- Deprecated in 0.7 -------------------------------------------------------
+#
+# These keep 0.6's names for the cell index columns, unless given an
+# index_prefix: "index_i" and "index_j" from a single grid, or "i_{n}" and
+# "j_{n}" from several.
 
-    See :func:`split_features` for the columns added.
-    """
-    return split_stream(
-        features, [grid], index_prefix=index_prefix, split_batch_size=split_batch_size
-    )
+_SINGLE_GRID_06_NAMES = {"cell_i_0": "index_i", "cell_j_0": "index_j"}
 
 
-def iter_overlay_raster_batches(
-    features,
-    raster,
-    bands: list[int] | None = None,
-    column: str | None = None,
-    *,
-    max_raster_memory_mb: float = 256,
-    split_batch_size: int = STREAM_BATCH_SIZE,
-    threads: int | None = None,
-    nodata: str = "null",
-    index_prefix: str = INDEX_PREFIX,
-) -> pyarrow.RecordBatchReader:
-    """Lazily split Arrow feature batches and attribute one raster.
-
-    See :func:`overlay_raster` for the parameters.
-    """
-    rasters = pandas.DataFrame(
-        {
-            "path": object_column([raster]),
-            "key": [_raster_key(raster) if column is None else column],
-            "bands": [None if bands is None else tuple(map(int, bands))],
-        }
-    )
-    return iter_overlay_rasters_batches(
-        features,
-        rasters,
-        max_raster_memory_mb=max_raster_memory_mb,
-        split_batch_size=split_batch_size,
-        threads=threads,
-        nodata=nodata,
-        index_prefix=index_prefix,
-    )
-
-
-def iter_overlay_rasters_batches(
-    features,
-    rasters: list | pandas.DataFrame,
-    *,
-    max_raster_memory_mb: float = 256,
-    split_batch_size: int = STREAM_BATCH_SIZE,
-    threads: int | None = None,
-    nodata: str = "null",
-    index_prefix: str = INDEX_PREFIX,
-) -> pyarrow.RecordBatchReader:
-    """Lazily split Arrow batches over all grids and attribute all rasters.
-
-    See :func:`overlay_rasters` for the parameters.
-    """
-    if max_raster_memory_mb <= 0:
-        raise ValueError("max_raster_memory_mb must be positive")
-    rasters = _normalise_rasters(rasters)
-    threads = default_threads() if threads is None else threads
-
-    # one sampler per distinct grid, numbered in order of first appearance
-    by_grid = {}
-    for source in describe_rasters(rasters):
-        if source.grid is None:
-            raise ValueError(
-                f"Raster {source.key!r} has no grid to split along: give it a "
-                "transform, as x and y coordinates or GeoZarr spatial: "
-                "attributes, and a CRS"
-            )
-        by_grid.setdefault(source.grid, _Described()).append(source)
-
-    samplers = {
-        index_columns(index_prefix, grid_number): RasterSampler(
-            sources,
-            threads=threads,
-            max_raster_memory_mb=max_raster_memory_mb,
-            nodata=nodata,
-        )
-        for grid_number, sources in enumerate(by_grid.values())
-    }
-    splits = split_stream(
-        features,
-        by_grid.keys(),
-        index_prefix=index_prefix,
-        split_batch_size=split_batch_size,
-    )
-    return _sample_arrow_stage(splits, samplers, threads=threads)
+def _single_grid_06_names(pieces, kwargs):
+    if "index_prefix" in kwargs:
+        return pieces
+    return pieces.rename(columns=_SINGLE_GRID_06_NAMES)
 
 
 def overlay_raster(
@@ -210,171 +347,48 @@ def overlay_raster(
     raster,
     bands: list[int] | None = None,
     column: str | None = None,
-    max_raster_memory_mb: float = 256,
-    threads: int | None = None,
-    nodata: str = "null",
-    index_prefix: str = INDEX_PREFIX,
+    experimental: bool = False,
+    lazy: bool = False,
+    **kwargs,
 ) -> geopandas.GeoDataFrame:
-    """Split features along a raster grid and attribute cell values
+    """Deprecated: use :func:`overlay` with ``{column: raster}``
 
-    Parameters
-    ----------
-    features : geopandas.GeoDataFrame
-        Point, LineString or Polygon features, or multi-part or mixed
-        geometries, which are split part by part
-    raster : str | pathlib.Path | rasterio dataset | xarray.DataArray
-        Raster file path, open rasterio dataset or DataArray, defining the
-        splitting grid and providing cell values
-    bands : list, optional
-        Labels of the bands to attribute, along the raster's ``band``
-        dimension: band numbers for a raster file (default: all bands)
-    column : str, optional
-        Key the values are attributed under (default: the raster's file name
-        stem, or a DataArray's name)
-    max_raster_memory_mb : float
-        Total size, in MiB, of the raster read buffers held at once, across
-        all threads. The GDAL block cache is separate, and limited to
-        :data:`snail.sampling.GDAL_CACHE_MB` unless ``GDAL_CACHEMAX`` is set.
-    threads : int, optional
-        Threads reading raster windows (default:
-        :func:`snail.sampling.default_threads`). See
-        :class:`snail.sampling.RasterSampler` for which rasters are read in
-        the pool.
-    nodata : {"null", "keep"}
-        Whether cells holding a raster's nodata value (or NaN, in an xarray
-        raster) are attributed as null (NaN in a GeoDataFrame), the default,
-        or as the value read.
-    index_prefix : str
-        Prefix of the cell index columns (default: "cell_")
-
-    Returns
-    -------
-    geopandas.GeoDataFrame
-        Split features in the CRS of the input features. Each piece has a
-        "split_id" column numbering its feature's pieces from zero, its grid
-        cell in columns "cell_i_0" and "cell_j_0" (-1 outside the raster), and
-        the raster's values there. Pieces outside the raster are attributed
-        NaN. If the features and raster CRS differ, features are reprojected
-        to the raster CRS for splitting and lookup, and the pieces
-        reprojected back.
-
-        Values are attributed by raster key: in one column named by the key
-        if a raster has no dimensions other than its spatial ones, or one
-        band is read; else in a column for each element, named
-        "{key}_{dim}_{label}" (as "{key}_band_{n}" for each band n; see
-        :func:`snail.sampling.flat_names`).
+    As in 0.6, the cell is in columns "index_i" and "index_j".
+    ``experimental`` and ``lazy`` are ignored.
     """
-    return geopandas.GeoDataFrame.from_arrow(
-        iter_overlay_raster_batches(
-            features,
-            raster,
-            bands,
-            column,
-            max_raster_memory_mb=max_raster_memory_mb,
-            threads=threads,
-            nodata=nodata,
-            index_prefix=index_prefix,
-        ).read_all()
-    )
+    deprecated("snail.overlay_raster", "snail.overlay(features, {key: raster})")
+    key = raster_key(raster) if column is None else column
+    pieces = overlay(features, {key: raster}, bands=bands, **kwargs)
+    return _single_grid_06_names(pieces, kwargs)
 
 
 def overlay_rasters(
     features: geopandas.GeoDataFrame,
-    rasters: list | pandas.DataFrame,
-    max_raster_memory_mb: float = 256,
-    threads: int | None = None,
-    nodata: str = "null",
-    index_prefix: str = INDEX_PREFIX,
+    rasters,
+    experimental: bool = False,
+    lazy: bool = False,
+    **kwargs,
 ) -> geopandas.GeoDataFrame:
-    """Split features along multiple raster grids and attribute cell values
+    """Deprecated: use :func:`overlay`
 
-    Every feature is split along the grid of every raster, and attributed the
-    values of every raster.
-
-    Parameters
-    ----------
-    features : geopandas.GeoDataFrame
-        Point, LineString or Polygon features, or multi-part or mixed
-        geometries, which are split part by part
-    rasters : list | pandas.DataFrame
-        Either a sequence of rasters (file paths, open rasterio datasets or
-        DataArrays), or a DataFrame. Its required ``path`` column holds the
-        rasters; optional ``bands`` and ``key`` columns select bands and name
-        the values.
-    max_raster_memory_mb : float
-        Total size, in MiB, of the raster read buffers held at once, across
-        all threads. The GDAL block cache is separate, and limited to
-        :data:`snail.sampling.GDAL_CACHE_MB` unless ``GDAL_CACHEMAX`` is set.
-    threads : int, optional
-        Threads reading raster windows (default:
-        :func:`snail.sampling.default_threads`). See
-        :class:`snail.sampling.RasterSampler` for which rasters are read in
-        the pool.
-    nodata : {"null", "keep"}
-        Whether cells holding a raster's nodata value (or NaN, in an xarray
-        raster) are attributed as null (NaN in a GeoDataFrame), the default,
-        or as the value read.
-    index_prefix : str
-        Prefix of the cell index columns (default: "cell_")
-
-    Returns
-    -------
-    geopandas.GeoDataFrame
-        Split features in the CRS of the input features. Each piece has a
-        "split_id" column numbering its feature's pieces from zero, its cell
-        in columns "cell_i_{n}" and "cell_j_{n}" for each distinct grid n, in
-        order of first appearance (-1 outside that grid), and the values of
-        every raster there.
-
-        Values are attributed by raster key: in one column named by the key
-        if a raster has no dimensions other than its spatial ones, or one
-        band is read; else in a column for each element, named
-        "{key}_{dim}_{label}" (as "{key}_band_{n}" for each band n; see
-        :func:`snail.sampling.flat_names`).
+    As in 0.6, the cells are in columns "i_{n}" and "j_{n}".
+    ``experimental`` and ``lazy`` are ignored.
     """
-    return geopandas.GeoDataFrame.from_arrow(
-        iter_overlay_rasters_batches(
-            features,
-            rasters,
-            max_raster_memory_mb=max_raster_memory_mb,
-            threads=threads,
-            nodata=nodata,
-            index_prefix=index_prefix,
-        ).read_all()
-    )
+    deprecated("snail.overlay_rasters", "snail.overlay")
+    kwargs.setdefault("index_prefix", "")
+    return overlay(features, rasters, **kwargs)
 
 
 def split_features(
     features: geopandas.GeoDataFrame,
     grid: GridDefinition,
-    *,
-    index_prefix: str = INDEX_PREFIX,
+    experimental: bool = False,
+    **kwargs,
 ) -> geopandas.GeoDataFrame:
-    """Split point, linestring or polygon features along a grid
+    """Deprecated: use :func:`split`
 
-    Features are implicitly reprojected to the grid CRS for splitting and
-    indexing, then returned in their original CRS. If either the features or
-    the grid have no CRS defined, they are assumed to share the same CRS.
-
-    Parameters
-    ----------
-    features : geopandas.GeoDataFrame
-        Point, LineString or Polygon features, or multi-part or mixed
-        geometries, which are split part by part
-    grid : GridDefinition
-        Grid to split features along
-    index_prefix : str
-        Prefix of the cell index columns (default: "cell_")
-
-    Returns
-    -------
-    geopandas.GeoDataFrame
-        Split features, with a "split_id" column numbering each feature's
-        pieces from zero, and each piece's grid cell in columns "cell_i_0" and
-        "cell_j_0" (-1 for pieces outside the grid)
+    As in 0.6, the cell is in columns "index_i" and "index_j".
+    ``experimental`` is ignored.
     """
-    return geopandas.GeoDataFrame.from_arrow(
-        iter_split_features_batches(
-            features, grid, index_prefix=index_prefix
-        ).read_all()
-    )
+    deprecated("snail.split_features", "snail.split")
+    return _single_grid_06_names(split(features, grid, **kwargs), kwargs)

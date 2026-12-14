@@ -451,6 +451,33 @@ TEST_CASE("LineString crossing whole grid splits when bounded, any direction",
   }
 }
 
+TEST_CASE("LineString splits when bounded on a north-up grid", "[decomposition]") {
+  // Regression test: most rasters are north-up, with a negative row
+  // height. The grid's extent must still be found, so that a line running
+  // into it is split within it and left whole outside it.
+  // 4 x 4 cells of 1 unit, rows running south from y = 4.
+  snail::grid::Grid north_up(4, 4, snail::transform::Affine(1, 0, 0, 0, -1, 4));
+  snail::geometry::LineString line({{-3.5, 0.5}, {1.5, 0.5}});
+
+  auto splits = split_line(line, north_up, true);
+
+  std::vector<linestr> expected = {
+      {{-3.5, 0.5}, {0.0, 0.5}},
+      {{0.0, 0.5}, {1.0, 0.5}},
+      {{1.0, 0.5}, {1.5, 0.5}},
+  };
+  REQUIRE(splits.size() == expected.size());
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    REQUIRE(splits[i].size() == expected[i].size());
+    for (std::size_t j = 0; j < expected[i].size(); ++j) {
+      REQUIRE(std::abs(splits[i][j].x - expected[i][j].x) < TOL);
+      REQUIRE(std::abs(splits[i][j].y - expected[i][j].y) < TOL);
+    }
+  }
+  REQUIRE(snail::operations::pointInBounds({0.5, 3.5}, north_up));
+  REQUIRE_FALSE(snail::operations::pointInBounds({0.5, 4.5}, north_up));
+}
+
 TEST_CASE("Segment collinear with grid edge splits within bounds when bounded",
           "[decomposition]") {
   // Regression test: a vertical segment collinear with a grid edge used to

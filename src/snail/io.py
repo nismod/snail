@@ -204,12 +204,20 @@ def _geoparquet_schema(schema: pyarrow.Schema) -> pyarrow.Schema:
 
 
 def write_feature_batches(reader, path, layer=None):
-    """Write an Arrow reader incrementally as GeoParquet or through GDAL."""
+    """Write an Arrow stream incrementally, as GeoParquet or through GDAL
+
+    Tensor value columns are flattened into a column per element (see
+    :func:`snail.tensors.flatten_tensors`), so that the file reads back
+    into a GeoDataFrame as plain columns.
+    """
+    from snail.tensors import flatten_tensors
+
     reader = (
         reader
         if isinstance(reader, pyarrow.RecordBatchReader)
         else pyarrow.RecordBatchReader.from_stream(reader)
     )
+    reader = flatten_tensors(reader)
     if Path(path).suffix.lower() in (".parquet", ".geoparquet"):
         schema = _geoparquet_schema(reader.schema)
         with pyarrow.parquet.ParquetWriter(path, schema) as writer:
