@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pandas
 
-from snail.intersection import GridDefinition
+from snail.grid import GridDefinition
 from snail.io import (
     arrow_crs,
     is_parquet,
@@ -17,7 +17,7 @@ from snail.io import (
 )
 from snail.overlay import overlay
 from snail.overlay import split as split_along
-from snail.sampling import parse_bands, raster_key
+from snail.rasters import parse_bands, raster_key
 
 # Module-level logger
 logger = logging.getLogger(__name__)

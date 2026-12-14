@@ -14,7 +14,7 @@ from geopandas.testing import assert_geodataframe_equal
 from shapely.geometry import LineString, Point
 
 import snail
-from snail.intersection import GridDefinition
+from snail.grid import GridDefinition
 from snail.io import write_feature_batches
 from snail.sampling import sample_cells
 from snail.tensors import COORDS_METADATA, field_coords, flatten_tensors

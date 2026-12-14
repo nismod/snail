@@ -18,7 +18,7 @@ import xarray
 from rasterio.transform import xy
 from shapely.geometry import Point
 
-from snail.intersection import GridDefinition
+from snail.grid import GridDefinition
 from snail.overlay import overlay
 from snail.sampling import RasterSampler
 

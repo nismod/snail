@@ -13,7 +13,7 @@ from snail.core.intersections import get_cell_indices as core_get_cell_indices
 
 import snail.core
 from snail import intersection
-from snail.intersection import GridDefinition
+from snail.grid import GridDefinition
 
 GRID = GridDefinition(None, 4, 4, (1.0, 0.0, 0.0, 0.0, 1.0, 0.0))
 

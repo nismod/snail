@@ -85,7 +85,7 @@ one batch of pieces at a time - whatever the file's size::
     import pyarrow
     import pyarrow.parquet
     from snail.core.intersections import split_linestrings
-    from snail.intersection import GridDefinition
+    from snail.grid import GridDefinition
 
     grid = GridDefinition.from_raster("hazard.tif")
 

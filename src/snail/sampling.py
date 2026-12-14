@@ -21,7 +21,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import pairwise
-from pathlib import Path
 
 import dask.array
 import numpy
@@ -34,7 +33,8 @@ import xarray
 from rasterio._env import get_gdal_config, set_gdal_config
 from rioxarray.exceptions import RioXarrayError
 
-from snail.intersection import GridDefinition
+from snail.grid import GridDefinition
+from snail.rasters import normalise_rasters
 
 logger = logging.getLogger(__name__)
 
@@ -141,13 +141,10 @@ class RasterSampler:
             raise ValueError("threads must be at least 1")
         if nodata not in ("null", "keep"):
             raise ValueError('nodata must be "null" or "keep"')
-        if isinstance(rasters, _Described):
+        if isinstance(rasters, DescribedRasters):
             self.sources = list(rasters)
         else:
-            table = normalise_rasters(rasters)
-            if bands is not None:
-                table["bands"] = [parse_bands(bands)] * len(table)
-            self.sources = describe_rasters(table)
+            self.sources = describe_rasters(normalise_rasters(rasters, bands))
         grids = {source.grid for source in self.sources if source.grid is not None}
         if len(grids) > 1:
             raise ValueError(
@@ -337,13 +334,13 @@ class RasterSampler:
         return datasets[index]
 
 
-class _Described(list):
+class DescribedRasters(list):
     """Rasters already described, to build samplers without reopening them"""
 
 
-def describe_rasters(table: pandas.DataFrame) -> "_Described":
+def describe_rasters(table: pandas.DataFrame) -> "DescribedRasters":
     """Read what a sampler needs to know about each raster in a rasters table"""
-    return _Described(
+    return DescribedRasters(
         _describe(row.path, row.key, getattr(row, "bands", None))
         for row in table.itertuples()
     )
@@ -958,87 +955,3 @@ def _plan_oversized_block_windows(
             ),
             window_positions,
         )
-
-
-def raster_key(raster) -> str:
-    """Default key for a raster path or open dataset: its file name stem"""
-    name = getattr(raster, "name", None)
-    if name is None:
-        if isinstance(raster, (str, Path)):
-            name = raster
-        else:
-            return "raster"
-    stem = Path(str(name)).stem
-    return stem or "raster"
-
-
-def _format_key(row, colnames):
-    if colnames:
-        # stitch together from metadata columns
-        return "|".join(f"{c}:{row.loc[c]}" for c in colnames)
-    # fall back to path as key
-    return raster_key(row.loc["path"])
-
-
-def object_column(values) -> numpy.ndarray:
-    """An object array of the values, which may themselves be arrays
-
-    Left to itself, pandas or numpy would read an array raster in a list as
-    more rows or columns.
-    """
-    column = numpy.empty(len(values), dtype=object)
-    for position, value in enumerate(values):
-        column[position] = value
-    return column
-
-
-def normalise_rasters(rasters) -> pandas.DataFrame:
-    """Coerce a raster, a sequence of rasters or a DataFrame to a rasters table
-
-    Ensures "path" and "key" columns, and parses any "bands" values.
-    """
-    if isinstance(rasters, pandas.DataFrame):
-        df = rasters.copy()
-        if "path" not in df.columns:
-            raise ValueError("Expected rasters DataFrame to have a 'path' column")
-    elif isinstance(
-        rasters,
-        (str, os.PathLike, xarray.DataArray, numpy.ndarray, dask.array.Array),
-    ) or hasattr(rasters, "read"):
-        df = pandas.DataFrame({"path": object_column([rasters])})
-    else:
-        df = pandas.DataFrame({"path": object_column(list(rasters))})
-
-    if "key" not in df.columns:
-        colnames = sorted(set(df.columns) - {"path", "bands"})
-        keys = [_format_key(row, colnames) for _, row in df.iterrows()]
-
-        if len(set(keys)) != len(keys):
-            # duplicate filename stems - fall back to full paths as keys
-            keys = [raster_key(p) for p in df.path]
-        df["key"] = keys
-
-    if "bands" in df.columns:
-        df["bands"] = df["bands"].apply(parse_bands)
-    return df
-
-
-def parse_bands(value) -> tuple | None:
-    """Parse a band numbers value to a tuple of ints
-
-    Accepts an int, a comma-separated string ("1,2,3"), or a list/tuple of
-    ints. Returns None for missing values (None or NaN), meaning "all bands".
-    """
-    if value is None:
-        return None
-    if isinstance(value, (list, tuple)):
-        return tuple(int(b) for b in value)
-    if isinstance(value, float):
-        if pandas.isna(value):
-            return None
-        return (int(value),)
-    if isinstance(value, str) and not value.strip():
-        return None
-    if isinstance(value, str):
-        return tuple(int(b) for b in value.split(","))
-    return (int(value),)

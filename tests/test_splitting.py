@@ -9,7 +9,7 @@ import pytest
 import shapely
 from shapely.geometry import LineString, box
 
-from snail.intersection import GridDefinition
+from snail.grid import GridDefinition
 from snail.splitting import number_runs, split_stream
 
 # north up, as most rasters are: rows run southwards from y = 10

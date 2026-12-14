@@ -15,33 +15,27 @@ layer of any size can be processed in bounded memory.
 
 import logging
 import os
-from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 
 import geopandas
 import numpy
-import pandas
 import pyarrow
-import xarray
 
 from snail._deprecation import deprecated
-from snail.intersection import GridDefinition
+from snail.grid import GridDefinition
 from snail.io import (
     INDEX_PREFIX,
     STREAM_BATCH_SIZE,
+    arrow_reader,
     index_columns,
     open_feature_batches,
 )
-from snail.io import arrow_reader as _arrow_reader
+from snail.rasters import normalise_rasters, raster_key
 from snail.sampling import (
+    DescribedRasters,
     RasterSampler,
-    _Described,
     default_threads,
     describe_rasters,
-    normalise_rasters,
-    object_column,
-    parse_bands,
-    raster_key,
 )
 from snail.splitting import split_stream
 from snail.tensors import flatten_tensors, value_array, value_field
@@ -187,14 +181,14 @@ def overlay(
 
     # one sampler per distinct grid, numbered in order of first appearance
     by_grid = {}
-    for source in describe_rasters(_raster_table(rasters, bands)):
+    for source in describe_rasters(normalise_rasters(rasters, bands)):
         if source.grid is None:
             raise ValueError(
                 f"Raster {source.key!r} has no grid to split along: give it a "
                 "transform, as x and y coordinates or GeoZarr spatial: "
                 "attributes, and a CRS"
             )
-        by_grid.setdefault(source.grid, _Described()).append(source)
+        by_grid.setdefault(source.grid, DescribedRasters()).append(source)
     samplers = {
         index_columns(index_prefix, grid_number): RasterSampler(
             sources,
@@ -222,7 +216,7 @@ def _apply(features, stage, batch_size):
     if isinstance(features, geopandas.GeoDataFrame):
         table = pyarrow.table(features.to_arrow(index=False, geometry_encoding="WKB"))
         table = table.append_column(_ROW, pyarrow.array(numpy.arange(len(features))))
-        result = flatten_tensors(stage(_arrow_reader(table, batch_size))).read_all()
+        result = flatten_tensors(stage(arrow_reader(table, batch_size))).read_all()
         rows = result.column(_ROW).to_numpy()
         frame = geopandas.GeoDataFrame.from_arrow(result.drop_columns([_ROW]))
         frame.index = features.index.take(rows)
@@ -246,36 +240,6 @@ def _read_lazily(path, batch_size) -> pyarrow.RecordBatchReader:
     return pyarrow.RecordBatchReader.from_batches(reader.schema, batches())
 
 
-def _raster_table(rasters, bands=None) -> pandas.DataFrame:
-    """The rasters table, with a key and band selection for each raster"""
-    if isinstance(rasters, xarray.Dataset):
-        rasters = {name: _variable(rasters, name) for name in rasters.data_vars}
-    if isinstance(rasters, Mapping):
-        rasters = pandas.DataFrame(
-            {"path": object_column(list(rasters.values())), "key": list(rasters)}
-        )
-    table = normalise_rasters(rasters)
-    duplicated = table["key"][table["key"].duplicated()].unique()
-    if len(duplicated):
-        raise ValueError(f"Raster keys must be unique; repeated: {list(duplicated)}")
-    if bands is not None:
-        bands = parse_bands(bands)
-        given = table["bands"] if "bands" in table else [None] * len(table)
-        table["bands"] = object_column([bands if own is None else own for own in given])
-    return table
-
-
-def _variable(dataset: xarray.Dataset, name) -> xarray.DataArray:
-    """A Dataset's variable, with any GeoZarr attributes of the Dataset"""
-    variable = dataset[name]
-    geozarr = {
-        key: value
-        for key, value in dataset.attrs.items()
-        if key.startswith(("spatial:", "proj:")) and key not in variable.attrs
-    }
-    return variable.assign_attrs(geozarr) if geozarr else variable
-
-
 def _sample_stage(source, samplers, *, threads) -> pyarrow.RecordBatchReader:
     """Attribute raster values to each batch of splits, lazily
 
@@ -285,7 +249,7 @@ def _sample_stage(source, samplers, *, threads) -> pyarrow.RecordBatchReader:
     The samplers are opened when the first batch is read, and closed after
     the last.
     """
-    source = _arrow_reader(source)
+    source = arrow_reader(source)
     values = {
         raster.key: value_field(
             raster.key, raster.dtype, raster.dims, raster.coords, _nodata(raster)

@@ -18,10 +18,7 @@ import xarray
 import zarr
 
 from snail._deprecation import deprecated
-from snail.intersection import (
-    GridDefinition,
-    _is_xarray_dataarray,
-)
+from snail.grid import GridDefinition
 from snail.tensors import (
     field_coords,
     field_nodata,
@@ -109,7 +106,7 @@ def arrow_reader(features, batch_size=STREAM_BATCH_SIZE):
     return pyarrow.RecordBatchReader.from_stream(features)
 
 
-def _extension(field):
+def geoarrow_extension(field):
     """Extension name and serialized metadata, from a registered type or field metadata"""
     if isinstance(field.type, pyarrow.ExtensionType):
         return (
@@ -127,7 +124,7 @@ def geometry_field(schema):
     """The single GeoArrow geometry field of a schema"""
     fields = []
     for field in schema:
-        extension, _ = _extension(field)
+        extension, _ = geoarrow_extension(field)
         if extension.startswith((b"geoarrow.", b"ogc.")):
             fields.append(field)
     if len(fields) != 1:
@@ -135,14 +132,14 @@ def geometry_field(schema):
     return fields[0]
 
 
-def _geoparquet_schema(schema):
+def geoparquet_schema(schema):
     """The schema, with GeoParquet ``geo`` metadata describing its geometry
 
     Written so that the stream can be written to a Parquet file as it is,
     and read back as GeoParquet.
     """
     geometry = geometry_field(schema)
-    extension, extension_metadata = _extension(geometry)
+    extension, extension_metadata = geoarrow_extension(geometry)
     encoding = (
         "WKB" if extension.endswith(b"wkb") else extension.decode().split(".")[-1]
     )
@@ -163,7 +160,7 @@ def _geoparquet_schema(schema):
 
 def arrow_crs(schema: pyarrow.Schema):
     """Read CRS JSON from a GeoArrow geometry field, if present."""
-    _, encoded = _extension(geometry_field(schema))
+    _, encoded = geoarrow_extension(geometry_field(schema))
     if not encoded:
         return None
     return json.loads(encoded).get("crs")
@@ -202,7 +199,7 @@ def write_feature_batches(reader, path, layer=None):
     )
     reader = flatten_tensors(reader)
     if is_parquet(path):
-        schema = _geoparquet_schema(reader.schema)
+        schema = geoparquet_schema(reader.schema)
         with pyarrow.parquet.ParquetWriter(path, schema) as writer:
             for batch in reader:
                 writer.write_batch(
@@ -441,7 +438,7 @@ def write_split_dataset(
         array.attrs.update(attrs)
         value_arrays[field.name] = (array, fill)
 
-    feature_schema = _geoparquet_schema(
+    feature_schema = geoparquet_schema(
         pyarrow.schema(features, metadata=schema.metadata)
     )
     rows = 0
@@ -673,7 +670,7 @@ def _read_raster_band_data(
     """Read a single band from a raster path, open rasterio dataset or DataArray"""
     if band_number < 1:
         raise ValueError(f"band_number must be >= 1, got {band_number}")
-    if _is_xarray_dataarray(source):
+    if isinstance(source, xarray.DataArray):
         return _select_dataarray_band(source, band_number)
 
     if _is_rasterio_dataset(source):
@@ -727,7 +724,7 @@ def _read_raster_metadata(
 ) -> tuple[GridDefinition, tuple[int]]:
     """Read grid definition and band indexes from a raster path, an open
     rasterio dataset or an xarray DataArray"""
-    if _is_xarray_dataarray(source):
+    if isinstance(source, xarray.DataArray):
         return _read_dataarray_metadata(source)
 
     with _open_raster(source) as dataset:

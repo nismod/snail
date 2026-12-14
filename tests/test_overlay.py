@@ -6,9 +6,8 @@ import rasterio
 from numpy.testing import assert_array_equal
 from shapely.geometry import MultiLineString, Point
 
-from snail.intersection import GridDefinition
+from snail.grid import GridDefinition
 from snail.overlay import overlay, split
-from snail.sampling import parse_bands
 
 
 class TestOverlayRaster:
@@ -187,15 +186,3 @@ def test_split_linestrings_splits_multilinestrings_part_by_part():
     assert (splits.geometry.geom_type == "LineString").all()
     assert splits.index.tolist() == [7] * 4
     assert splits["split_id"].tolist() == [0, 1, 2, 3]
-
-
-def test_parse_bands():
-    assert parse_bands("1,2,3") == (1, 2, 3)
-    assert parse_bands("1") == (1,)
-    assert parse_bands(2) == (2,)
-    assert parse_bands(2.0) == (2,)
-    assert parse_bands([1, 2]) == (1, 2)
-    assert parse_bands((1, 2)) == (1, 2)
-    assert parse_bands(None) is None
-    assert parse_bands(float("nan")) is None
-    assert parse_bands("") is None

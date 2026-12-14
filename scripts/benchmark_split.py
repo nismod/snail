@@ -1,4 +1,4 @@
-"""Benchmark the default bounded C++ polygon splitter.
+"""Benchmark splitting polygons with snail.split, from a GeoDataFrame.
 
 Run:
     python scripts/benchmark_split.py
@@ -13,10 +13,8 @@ import time
 import geopandas
 from shapely.geometry import Point, Polygon
 
-from snail.intersection import (
-    GridDefinition,
-    split_polygons,
-)
+import snail
+from snail.grid import GridDefinition
 
 
 def buildings_workload(n=500, seed=42):
@@ -82,7 +80,7 @@ def main():
     ]
     print(f"{'workload':<22} {'split':>12}   pieces")
     for name, geoms, grid, repetitions in workloads:
-        elapsed, splits = run(split_polygons, geoms, grid, repetitions)
+        elapsed, splits = run(snail.split, geoms, grid, repetitions)
         expected = sum(g.area for g in geoms)
         total = splits.geometry.area.sum()
         if abs(total - expected) > 1e-6 * expected:

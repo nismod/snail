@@ -22,10 +22,10 @@ from snail.core.intersections import split_geometries as _split_geometries_core
 from snail.io import (
     INDEX_PREFIX,
     STREAM_BATCH_SIZE,
-    _extension,
-    _geoparquet_schema,
     arrow_reader,
+    geoarrow_extension,
     geometry_field,
+    geoparquet_schema,
     index_columns,
 )
 
@@ -42,7 +42,7 @@ _WKB_SCHEMA = pyarrow.schema(
 
 
 def _wkb_field(field):
-    _, extension_metadata = _extension(field)
+    _, extension_metadata = geoarrow_extension(field)
     metadata = {b"ARROW:extension:name": b"geoarrow.wkb"}
     if extension_metadata is not None:
         metadata[b"ARROW:extension:metadata"] = extension_metadata
@@ -53,7 +53,7 @@ def _wkb_field(field):
 
 def _field_crs(field):
     """The CRS a GeoArrow field declares, or None"""
-    _, extension_metadata = _extension(field)
+    _, extension_metadata = geoarrow_extension(field)
     if not extension_metadata:
         return None
     crs = json.loads(extension_metadata).get("crs")
@@ -99,7 +99,7 @@ def split_schema(schema, index_names):
         fields.extend(
             pyarrow.field(name, pyarrow.int64(), nullable=False) for name in names
         )
-    return _geoparquet_schema(pyarrow.schema(fields, metadata=schema.metadata))
+    return geoparquet_schema(pyarrow.schema(fields, metadata=schema.metadata))
 
 
 def _storage(array):
@@ -113,7 +113,7 @@ def _storage(array):
 
 def _as_wkb(column, field):
     """A geometry column as a plain binary array of WKB"""
-    extension, _ = _extension(field)
+    extension, _ = geoarrow_extension(field)
     column = _storage(column)
     if extension.endswith(b"wkb"):
         return column.cast(pyarrow.binary())

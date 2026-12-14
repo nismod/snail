@@ -11,7 +11,7 @@ from rasterio.transform import from_origin
 from shapely.geometry import Point
 
 import snail.sampling
-from snail.intersection import GridDefinition
+from snail.grid import GridDefinition
 from snail.overlay import overlay
 from snail.sampling import (
     GDAL_CACHE_MB,

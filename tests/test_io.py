@@ -8,7 +8,7 @@ from numpy.testing import assert_array_equal
 from rasterio.crs import CRS
 
 import snail
-from snail.intersection import GridDefinition
+from snail.grid import GridDefinition
 from snail.io import (
     is_parquet,
     open_feature_batches,
