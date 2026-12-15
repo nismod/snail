@@ -13,19 +13,11 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.polygon import LinearRing, orient
 from snail.core.intersections import split_linestring as core_split_linestring
 
-from snail.intersection import (
-    GridDefinition,
-    aggregate_values_to_grid,
-)
-from snail.intersection import (
-    _split_geometries as split_geometries,
-)
-from snail.intersection import (
-    _split_linestrings as split_linestrings,
-)
-from snail.intersection import (
-    _split_polygons as split_polygons,
-)
+from snail.grid import GridDefinition
+from snail.intersection import _split_geometries as split_geometries
+from snail.intersection import _split_linestrings as split_linestrings
+from snail.intersection import _split_polygons as split_polygons
+from snail.intersection import aggregate_values_to_grid
 
 
 @pytest.fixture

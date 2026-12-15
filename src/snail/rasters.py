@@ -1,8 +1,10 @@
 """The rasters to read: a table of each raster, its key and its bands
 
-:func:`snail.overlay` and :class:`snail.sampling.RasterSampler` take rasters
-in several forms. :func:`normalise_rasters` turns any of them into one
-table, with a row per raster.
+:func:`snail.overlay <snail.overlay.overlay>` and
+:class:`snail.sampling.RasterSampler` take rasters in several forms.
+
+:func:`normalise_rasters` turns any of them into one table, with a row per
+raster.
 """
 
 import os

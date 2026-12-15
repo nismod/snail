@@ -2700,7 +2700,6 @@ wheels = [
 
 [[package]]
 name = "nismod-snail"
-version = "0.5.4"
 source = { editable = "." }
 dependencies = [
     { name = "dask", extra = ["array"] },

@@ -1,9 +1,13 @@
 """Split GeoDataFrames along a grid, and aggregate values to grid cells
 
-The GeoDataFrame splitters here are 0.6's, deprecated in 0.7: use
-:func:`snail.split`. :func:`to_geoarrow` and :func:`read_split_stream` feed
-and read the C++ splitters in :mod:`snail.core.intersections`.
-:class:`snail.grid.GridDefinition` is also importable from here.
+The GeoDataFrame splitters here are deprecated: use :func:`snail.split
+<snail.overlay.split>`.
+
+:func:`to_geoarrow` and :func:`read_split_stream` feed and read the C++
+splitters in :mod:`snail.core.intersections`.
+
+:class:`snail.grid.GridDefinition` is importable here, but deprecated: use
+the :module:`snail.grid` path.
 """
 
 import logging
@@ -27,7 +31,16 @@ from snail.core.intersections import (
 )
 
 # re-exported, as GridDefinition was defined here until 0.7
-from snail.grid import GridDefinition
+from snail.grid import GridDefinition as _GridDefinition
+
+
+def __getattr__(name):
+    """Keep the old import working while directing users to ``snail.grid``."""
+    if name == "GridDefinition":
+        deprecated("snail.intersection.GridDefinition", "snail.grid.GridDefinition")
+        return _GridDefinition
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # Module-level logger
 logger = logging.getLogger(__name__)
@@ -225,7 +238,7 @@ def _split(split_core, geometries, grid, encoding="geoarrow", **split_kwargs):
 
 def _split_linestrings(
     linestring_features: geopandas.GeoDataFrame,
-    grid: GridDefinition,
+    grid: _GridDefinition,
     bounded=False,
 ) -> geopandas.GeoDataFrame:
     """Split linestrings along a grid
@@ -267,7 +280,7 @@ def _split_linestrings(
 
 
 def _split_polygons(
-    polygon_features: geopandas.GeoDataFrame, grid: GridDefinition
+    polygon_features: geopandas.GeoDataFrame, grid: _GridDefinition
 ) -> geopandas.GeoDataFrame:
     """Split polygons along a grid using the bounded C++ splitter."""
     # split every feature in one call: crossing into the extension per
@@ -283,7 +296,7 @@ def _split_polygons(
 
 def _split_geometries(
     features: geopandas.GeoDataFrame,
-    grid: GridDefinition,
+    grid: _GridDefinition,
     bounded=False,
 ) -> geopandas.GeoDataFrame:
     """Split features of any geometry type along a grid
@@ -339,7 +352,7 @@ def ij_to_idx(ij: tuple[int], width: int, height: int):
 def aggregate_values_to_grid(
     splits: geopandas.GeoDataFrame,
     value_column: str,
-    grid: GridDefinition,
+    grid: _GridDefinition,
     index_i: str = "index_i",
     index_j: str = "index_j",
     fill_value: float = 0.0,
@@ -421,14 +434,14 @@ def aggregate_values_to_grid(
 # -- Deprecated in 0.7 -------------------------------------------------------
 #
 # The 0.6 functions for splitting a GeoDataFrame, and the helpers of its
-# materialised overlay, kept for one release. :func:`snail.split` and
-# :func:`snail.overlay` replace them.
+# materialised overlay, kept for one release. :func:`snail.split <snail.overlay.split>` and
+# :func:`snail.overlay <snail.overlay.overlay>` replace them.
 
 
 def split_linestrings(linestring_features, grid, bounded=False):
-    """Deprecated: use :func:`snail.split`
+    """Deprecated: use :func:`snail.split <snail.overlay.split>`
 
-    Splits as :func:`snail.split`, but keeps the pieces in the grid's CRS,
+    Splits as :func:`snail.split <snail.overlay.split>`, but keeps the pieces in the grid's CRS,
     and names their cell columns "cell_i" and "cell_j".
     """
     deprecated("snail.intersection.split_linestrings", "snail.split")
@@ -436,37 +449,37 @@ def split_linestrings(linestring_features, grid, bounded=False):
 
 
 def split_polygons(polygon_features, grid):
-    """Deprecated: use :func:`snail.split`, as :func:`split_linestrings`"""
+    """Deprecated: use :func:`snail.split <snail.overlay.split>`, as :func:`split_linestrings`"""
     deprecated("snail.intersection.split_polygons", "snail.split")
     return _split_polygons(polygon_features, grid)
 
 
 def split_polygons_experimental(polygon_features, grid):
-    """Deprecated: use :func:`snail.split`, as :func:`split_linestrings`"""
+    """Deprecated: use :func:`snail.split <snail.overlay.split>`, as :func:`split_linestrings`"""
     deprecated("snail.intersection.split_polygons_experimental", "snail.split")
     return _split_polygons(polygon_features, grid)
 
 
 def split_geometries(features, grid, bounded=False):
-    """Deprecated: use :func:`snail.split`, as :func:`split_linestrings`"""
+    """Deprecated: use :func:`snail.split <snail.overlay.split>`, as :func:`split_linestrings`"""
     deprecated("snail.intersection.split_geometries", "snail.split")
     return _split_geometries(features, grid, bounded=bounded)
 
 
 def split_points(points, _grid):
-    """Deprecated: points need no splitting; :func:`snail.split` takes them"""
+    """Deprecated: points need no splitting; :func:`snail.split <snail.overlay.split>` takes them"""
     deprecated("snail.intersection.split_points", "snail.split")
     return points
 
 
 def prepare_points(features):
-    """Deprecated: :func:`snail.split` takes multi-part geometries"""
+    """Deprecated: :func:`snail.split <snail.overlay.split>` takes multi-part geometries"""
     deprecated("snail.intersection.prepare_points", "snail.split")
     return features.explode(ignore_index=True)
 
 
 def prepare_linestrings(features):
-    """Deprecated: :func:`snail.split` takes multi-part geometries
+    """Deprecated: :func:`snail.split <snail.overlay.split>` takes multi-part geometries
 
     Merges the parts of each MultiLineString where they join, then gives
     each part a row of its own, resetting the index.
@@ -477,7 +490,7 @@ def prepare_linestrings(features):
 
 
 def prepare_polygons(features):
-    """Deprecated: :func:`snail.split` takes multi-part geometries"""
+    """Deprecated: :func:`snail.split <snail.overlay.split>` takes multi-part geometries"""
     deprecated("snail.intersection.prepare_polygons", "snail.split")
     return features.explode(ignore_index=True)
 
@@ -498,7 +511,7 @@ def generate_grid_boxes(grid):
 
 
 def split_features_for_rasters(features, grids, split_func=None, index_prefix=""):
-    """Deprecated: use :func:`snail.split`, which splits on several grids
+    """Deprecated: use :func:`snail.split <snail.overlay.split>`, which splits on several grids
 
     As in 0.6, the cells are in columns "i_{n}" and "j_{n}". ``split_func``
     is ignored: every geometry type is split.
@@ -567,7 +580,7 @@ def _midpoint_cells(geometries, grid) -> tuple[numpy.ndarray, numpy.ndarray]:
 
 
 def apply_indices(features, grid, index_i="index_i", index_j="index_j"):
-    """Deprecated: :func:`snail.split` gives each piece its cell"""
+    """Deprecated: :func:`snail.split <snail.overlay.split>` gives each piece its cell"""
     deprecated("snail.intersection.apply_indices", "snail.split")
     i, j = _midpoint_cells(features.geometry.values, grid)
     indexed = features.copy()
@@ -577,7 +590,7 @@ def apply_indices(features, grid, index_i="index_i", index_j="index_j"):
 
 
 def get_indices(geom, grid, index_i="index_i", index_j="index_j") -> pandas.Series:
-    """Deprecated: :func:`snail.split` gives each piece its cell"""
+    """Deprecated: :func:`snail.split <snail.overlay.split>` gives each piece its cell"""
     deprecated("snail.intersection.get_indices", "snail.split")
     i, j = _midpoint_cells([geom], grid)
     return pandas.Series(index=(index_i, index_j), data=[i[0], j[0]])

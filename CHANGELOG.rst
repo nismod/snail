@@ -1,0 +1,98 @@
+Changelog
+=========
+
+0.7.0 (unreleased)
+------------------
+
+snail v0.7 supports overlaying large layers on large rasters in bounded memory,
+and simplifies the API.
+
+Added
+~~~~~
+
+- :func:`snail.split <snail.overlay.split>` and :func:`snail.overlay
+  <snail.overlay.overlay>` split features along grids, and attribute raster
+  values, for any geometry type. Given a GeoDataFrame they return a
+  GeoDataFrame; given an Arrow stream, Table or vector file path they return a
+  lazy :class:`pyarrow.RecordBatchReader`, so inputs can be larger than memory.
+- Rasters can be given as paths or URLs, rasterio datasets, xarray DataArrays
+  or Datasets (with GeoZarr attributes, and any number of dimensions), or numpy
+  or dask arrays; several as a list, a dict of ``{key: raster}`` or a
+  DataFrame.
+- Raster reads run in several threads (``threads=``), within a total buffer
+  budget (``max_raster_memory_mb=``), and decode only the blocks that hold a
+  piece. The GDAL block cache is limited to 256 MiB while reading, unless
+  ``GDAL_CACHEMAX`` is set.
+- :func:`snail.io.write_split_dataset` and :func:`~snail.io.read_split_dataset`
+  write and read an overlay as a GeoParquet file of pieces paired with a Zarr
+  store of their values. ``snail split`` and ``snail process`` write them with
+  ``-z``, ``--id-column`` and ``--coords``.
+- :class:`snail.sampling.RasterSampler` and :func:`snail.sampling.sample_cells`
+  read raster values at given cells.
+- ``snail split`` and ``snail process`` take ``--threads``,
+  ``--max-raster-memory-mb`` and ``--batch-size``, and stream from input to
+  output.
+- ``bounded=True`` in :func:`snail.split <snail.overlay.split>` cuts lines only
+  within a grid's extent.
+- Helper modules :mod:`snail.grid` (:class:`~snail.grid.GridDefinition`),
+  :mod:`snail.rasters` (tables of rasters) and :mod:`snail.tensors` (raster
+  value columns in Arrow).
+
+Changed
+~~~~~~~
+
+These change results, compared with 0.6:
+
+- Cell index columns are named ``cell_i_{n}`` and ``cell_j_{n}`` for the nth
+  grid, including a single grid (this was ``index_i`` and ``index_j`` in 0.6).
+  Set the prefix with ``index_prefix=``.
+- Each feature's pieces are numbered from zero in a ``split_id`` column (``split``
+  in 0.6). With several grids, ``split_id`` numbers a feature's pieces across
+  all of them.
+- Value columns are named by raster key, without a ``_band_1`` suffix for a
+  single band. In a stream, a raster with several bands or other dimensions
+  gives one ``fixed_shape_tensor`` column.
+- Cells holding a raster's nodata value are null, not the nodata value. Pass
+  ``nodata="keep"`` for the values as read.
+- The parts of a multi-part line are split separately, and no longer merged
+  first where they join - this is up to the caller if it makes sense to first
+  merge multi-linestrings where possible.
+- A piece's cell comes from the splitter, not the midpoint of its bounding box,
+  so a piece lying exactly on a grid line may get a different cell.
+- GeoParquet covering columns, such as ``bbox``, are dropped from the splits.
+- ``GridDefinition`` moved to :mod:`snail.grid`. It can still be imported from
+  :mod:`snail.intersection`.
+
+Deprecated
+~~~~~~~~~~
+
+These warn with a ``FutureWarning``, and will be removed in 0.8:
+
+- ``snail.overlay_raster``, ``snail.overlay_rasters`` and
+  ``snail.split_features``: use :func:`snail.overlay <snail.overlay.overlay>` and :func:`snail.split <snail.overlay.split>`.
+  They still return 0.6's column names.
+- In :mod:`snail.intersection`: ``split_linestrings``, ``split_polygons``,
+  ``split_polygons_experimental``, ``split_points``, ``split_geometries``,
+  ``split_features_for_rasters``, ``prepare_linestrings``,
+  ``prepare_polygons``, ``prepare_points``, ``apply_indices`` and
+  ``get_indices``: use :func:`snail.split <snail.overlay.split>`. ``get_raster_values_for_splits``:
+  use :func:`snail.sampling.sample_cells`. ``generate_grid_boxes``: use
+  :func:`shapely.box`.
+- In :mod:`snail.io`: ``read_rasters``, ``read_raster_band_data``,
+  ``read_raster_metadata``, ``extend_rasters_metadata`` and
+  ``band_column_name``: use :func:`snail.overlay <snail.overlay.overlay>`,
+  :class:`snail.sampling.RasterSampler` or
+  :meth:`GridDefinition.from_raster <snail.grid.GridDefinition.from_raster>`.
+- ``snail.core.get_cell_indices``: use :func:`snail.split <snail.overlay.split>`.
+
+Removed
+~~~~~~~
+
+- The ``experimental`` and ``lazy`` arguments are ignored: there is one
+  splitter, and rasters are always read in windows.
+- ``snail split`` and ``snail process`` no longer take ``-x/--experimental`` or
+  ``--lazy-rasters``.
+- ``snail.overlay.parse_bands`` moved to :func:`snail.rasters.parse_bands`.
+- ``snail.intersection.get_cell_indices``, a re-export of the C++ function: use
+  :func:`snail.split <snail.overlay.split>`.
+- ``snail.tqdm_standin``, and the ``SNAIL_PROGRESS`` progress bar.

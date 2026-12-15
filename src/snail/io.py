@@ -320,7 +320,7 @@ def write_split_dataset(
     Parameters
     ----------
     pieces
-        A stream from :func:`snail.overlay` (or a Table, or GeoDataFrame
+        A stream from :func:`snail.overlay <snail.overlay.overlay>` (or a Table, or GeoDataFrame
         with value columns), holding ``split_id``, the cell index columns
         and each raster's value column
     path : str | pathlib.Path
@@ -335,7 +335,7 @@ def write_split_dataset(
         Other columns to label ``split`` with in the store, such as an
         asset type to select damage curves by. They stay in the file too.
     index_prefix : str
-        Prefix of the cell index columns (default: "cell_")
+        Prefix of the cell index columns (default: ``"cell_"``)
     chunk_size : int
         Length of the store's chunks along ``split``. Chunks are whole along
         every other dimension.
@@ -660,7 +660,7 @@ def read_raster_metadata(source):
 
 
 def extend_rasters_metadata(rasters):
-    """Deprecated: :func:`snail.overlay` reads the grid and bands of rasters
+    """Deprecated: :func:`snail.overlay <snail.overlay.overlay>` reads the grid and bands of rasters
 
     Adds "grid_id" and "bands" columns to a rasters table, and returns it
     with the list of distinct grids.
@@ -670,7 +670,7 @@ def extend_rasters_metadata(rasters):
 
 
 def read_rasters(rasters, lazy: bool = False):
-    """Deprecated: use :func:`snail.overlay` or :class:`snail.sampling.RasterSampler`
+    """Deprecated: use :func:`snail.overlay <snail.overlay.overlay>` or :class:`snail.sampling.RasterSampler`
 
     Yields ``(raster, band_number, data)`` for each band of each raster in
     a table with "path" and "bands" columns.

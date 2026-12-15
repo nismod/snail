@@ -15,7 +15,8 @@ GEOZARR = {
 
 
 def test_grid_is_still_importable_from_intersection():
-    assert snail.intersection.GridDefinition is GridDefinition
+    with pytest.warns(FutureWarning, match="snail.intersection.GridDefinition"):
+        assert snail.intersection.GridDefinition is GridDefinition
 
 
 def test_grid_from_extent():

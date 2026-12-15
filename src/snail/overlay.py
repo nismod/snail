@@ -75,7 +75,7 @@ def split(
         If True, lines are cut only within a grid's extent; a part outside
         it is left whole. Points and polygons are not affected.
     index_prefix : str
-        Prefix of the cell index columns (default: "cell_")
+        Prefix of the cell index columns (default: ``"cell_"``)
     batch_size : int
         Rows per batch read from a GeoDataFrame, Table or file, and the
         target number of pieces per output batch
@@ -86,8 +86,8 @@ def split(
         A GeoDataFrame for a GeoDataFrame, else a lazy stream. Each piece
         keeps its feature's columns (and, in a GeoDataFrame, its index
         label), and gains a "split_id" column numbering its feature's pieces
-        from zero, and its cell on the nth grid in columns "cell_i_{n}" and
-        "cell_j_{n}" (-1 outside the grid).
+        from zero, and its cell on the nth grid in columns ``cell_i_{n}`` and
+        ``cell_j_{n}`` (-1 outside the grid).
     """
     grids = [grid] if isinstance(grid, GridDefinition) else list(grid)
 
@@ -151,7 +151,7 @@ def overlay(
         Whether cells holding a raster's nodata value (or NaN, in a
         DataArray) are attributed as null, the default, or as the value read
     index_prefix : str
-        Prefix of the cell index columns (default: "cell_")
+        Prefix of the cell index columns (default: ``"cell_"``)
     batch_size : int
         Rows per batch read from a GeoDataFrame, Table or file, and the
         target number of pieces per output batch
