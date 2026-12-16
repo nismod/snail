@@ -88,7 +88,12 @@ Benchmarks
 Results depend on the machine: compare changes in the same environment, on the
 same workload.
 
-- ``python scripts/benchmark_split.py`` times :func:`snail.split <snail.overlay.split>` on polygon
+- ``python scripts/make_benchmark_data.py DIR`` makes synthetic flood depth
+  rasters and roads, with dense street grids in towns where many pieces share
+  a cell. ``python scripts/benchmark_overlay.py DIR`` times an overlay of them,
+  with options for threads, batch size and the memory budget. Pass smaller
+  ``--width``, ``--height`` and ``--features`` for a quick run.
+- ``python scripts/benchmark_split.py`` times :func:`snail.split <snail.operations.split>` on polygon
   workloads, from a GeoDataFrame.
 - ``python scripts/benchmark_raster_reads.py`` reports raster windows read,
   buffer bytes and timings for dense, linear, clustered and sparse layouts of
