@@ -2,10 +2,12 @@ import argparse
 import logging
 import os
 import sys
+import warnings
 from pathlib import Path
 
 import pandas
 
+from snail._deprecation import REMOVED_IN
 from snail.grid import GridDefinition
 from snail.io import (
     arrow_crs,
@@ -15,8 +17,8 @@ from snail.io import (
     write_feature_batches,
     write_split_dataset,
 )
-from snail.overlay import overlay
-from snail.overlay import split as split_along
+from snail.operations import overlay
+from snail.operations import split as split_along
 from snail.rasters import parse_bands, raster_key
 
 # Module-level logger
@@ -28,7 +30,8 @@ def _add_paired_arguments(parser):
         "--id-column",
         type=str,
         required=False,
-        help="Feature column identifying each piece's feature in the Zarr store",
+        help="Feature column identifying each piece's feature in the Zarr store "
+        "(default: pieces are labelled by split_id and cell indices only)",
     )
     parser.add_argument(
         "--coords",
@@ -39,10 +42,13 @@ def _add_paired_arguments(parser):
     )
 
 
-def _check_paired_output(output, id_column):
+def _add_lazy_rasters_argument(parser):
+    # accepted and ignored until 0.8: rasters are always read in windows
+    parser.add_argument("--lazy-rasters", action="store_true", help=argparse.SUPPRESS)
+
+
+def _check_paired_output(output):
     """Exit unless paired output can be written next to ``output``"""
-    if id_column is None:
-        sys.exit("Error: Expected --id-column to label pieces in the Zarr store")
     if not is_parquet(output):
         sys.exit(
             "Error: Expected a GeoParquet (.parquet, .geoparquet or .gpq) output to "
@@ -72,6 +78,10 @@ def snail(args=None):
     """snail command"""
     parser = argparse.ArgumentParser(prog="snail")
     parser.add_argument("--verbose", "-v", action="count", default=0)
+    # accepted and ignored until 0.8: there is one splitter
+    parser.add_argument(
+        "-x", "--experimental", action="store_true", help=argparse.SUPPRESS
+    )
     subparsers = parser.add_subparsers(help="Run a command")
 
     parser_split = subparsers.add_parser(
@@ -184,10 +194,10 @@ def snail(args=None):
         type=str,
         required=False,
         help="Zarr store to write raster values to, beside a GeoParquet "
-        "--output holding the split features (requires --attribute and "
-        "--id-column)",
+        "--output holding the split features (requires --attribute)",
     )
     _add_paired_arguments(parser_split)
+    _add_lazy_rasters_argument(parser_split)
     parser_split.set_defaults(func=split)
 
     parser_process = subparsers.add_parser(
@@ -236,13 +246,24 @@ def snail(args=None):
         "--output-zarr",
         action="store_true",
         help="Write raster values to a Zarr store beside each GeoParquet "
-        "output, named as the output with a '.zarr' extension (requires "
-        "--id-column)",
+        "output, named as the output with a '.zarr' extension",
     )
     _add_paired_arguments(parser_process)
+    _add_lazy_rasters_argument(parser_process)
     parser_process.set_defaults(func=process)
 
     args = parser.parse_args(args)
+    for option, given in [
+        ("-x/--experimental", args.experimental),
+        ("--lazy-rasters", getattr(args, "lazy_rasters", False)),
+    ]:
+        if given:
+            warnings.warn(
+                f"{option} is deprecated, has no effect, and will be removed in "
+                f"snail {REMOVED_IN}",
+                FutureWarning,
+                stacklevel=2,
+            )
 
     # Enable logging
     if args.verbose > 2:
@@ -301,7 +322,7 @@ def split(args):
             sys.exit("Error: Expected --attribute and --raster to write --output-zarr")
         if args.all_layers:
             sys.exit("Error: Expected a single layer to write --output-zarr")
-        _check_paired_output(args.output, args.id_column)
+        _check_paired_output(args.output)
 
     if args.all_layers:
         if Path(args.output).suffix.lower() != ".gpkg":
@@ -375,7 +396,7 @@ def process(args):
     vector_layers = _fill_output_paths(vector_layers, rasters_name)
     if args.output_zarr:
         for output_path in vector_layers.output_path:
-            _check_paired_output(output_path, args.id_column)
+            _check_paired_output(output_path)
 
     for vector_layer in vector_layers.itertuples():
         _process_layer(

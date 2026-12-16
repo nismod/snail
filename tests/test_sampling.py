@@ -12,7 +12,7 @@ from shapely.geometry import Point
 
 import snail.sampling
 from snail.grid import GridDefinition
-from snail.overlay import overlay
+from snail.operations import overlay
 from snail.sampling import (
     GDAL_CACHE_MB,
     RasterSampler,

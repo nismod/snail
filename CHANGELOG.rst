@@ -10,8 +10,8 @@ and simplifies the API.
 Added
 ~~~~~
 
-- :func:`snail.split <snail.overlay.split>` and :func:`snail.overlay
-  <snail.overlay.overlay>` split features along grids, and attribute raster
+- :func:`snail.split <snail.operations.split>` and :func:`snail.overlay
+  <snail.operations.overlay>` split features along grids, and attribute raster
   values, for any geometry type. Given a GeoDataFrame they return a
   GeoDataFrame; given an Arrow stream, Table or vector file path they return a
   lazy :class:`pyarrow.RecordBatchReader`, so inputs can be larger than memory.
@@ -32,8 +32,11 @@ Added
 - ``snail split`` and ``snail process`` take ``--threads``,
   ``--max-raster-memory-mb`` and ``--batch-size``, and stream from input to
   output.
-- ``bounded=True`` in :func:`snail.split <snail.overlay.split>` cuts lines only
+- ``bounded=True`` in :func:`snail.split <snail.operations.split>` cuts lines only
   within a grid's extent.
+- :mod:`snail.operations` holds :func:`~snail.operations.split` and
+  :func:`~snail.operations.overlay`, and the deprecated functions that were in
+  ``snail.overlay``.
 - Helper modules :mod:`snail.grid` (:class:`~snail.grid.GridDefinition`),
   :mod:`snail.rasters` (tables of rasters) and :mod:`snail.tensors` (raster
   value columns in Arrow).
@@ -62,6 +65,9 @@ These change results, compared with 0.6:
 - GeoParquet covering columns, such as ``bbox``, are dropped from the splits.
 - ``GridDefinition`` moved to :mod:`snail.grid`. It can still be imported from
   :mod:`snail.intersection`.
+- :func:`snail.intersection.aggregate_values_to_grid` reads cell indices from
+  ``cell_i_0`` and ``cell_j_0`` by default now; :func:`snail.split
+  <snail.operations.split>` used to name them ``index_i`` and ``index_j``.
 
 Deprecated
 ~~~~~~~~~~
@@ -69,30 +75,34 @@ Deprecated
 These warn with a ``FutureWarning``, and will be removed in 0.8:
 
 - ``snail.overlay_raster``, ``snail.overlay_rasters`` and
-  ``snail.split_features``: use :func:`snail.overlay <snail.overlay.overlay>` and :func:`snail.split <snail.overlay.split>`.
+  ``snail.split_features``: use :func:`snail.overlay <snail.operations.overlay>` and :func:`snail.split <snail.operations.split>`.
   They still return 0.6's column names.
 - In :mod:`snail.intersection`: ``split_linestrings``, ``split_polygons``,
   ``split_polygons_experimental``, ``split_points``, ``split_geometries``,
   ``split_features_for_rasters``, ``prepare_linestrings``,
   ``prepare_polygons``, ``prepare_points``, ``apply_indices`` and
-  ``get_indices``: use :func:`snail.split <snail.overlay.split>`. ``get_raster_values_for_splits``:
+  ``get_indices``: use :func:`snail.split <snail.operations.split>`. ``get_raster_values_for_splits``:
   use :func:`snail.sampling.sample_cells`. ``generate_grid_boxes``: use
   :func:`shapely.box`.
 - In :mod:`snail.io`: ``read_rasters``, ``read_raster_band_data``,
   ``read_raster_metadata``, ``extend_rasters_metadata`` and
-  ``band_column_name``: use :func:`snail.overlay <snail.overlay.overlay>`,
+  ``band_column_name``: use :func:`snail.overlay <snail.operations.overlay>`,
   :class:`snail.sampling.RasterSampler` or
   :meth:`GridDefinition.from_raster <snail.grid.GridDefinition.from_raster>`.
-- ``snail.core.get_cell_indices``: use :func:`snail.split <snail.overlay.split>`.
+- ``snail.core.get_cell_indices``: use :func:`snail.split <snail.operations.split>`.
+- The ``snail.overlay`` module: import from :mod:`snail.operations`.
+  Importing it makes ``snail.overlay`` refer to the module, which can still be
+  called as the function.
+- ``snail split`` and ``snail process`` options ``-x/--experimental`` and
+  ``--lazy-rasters``, which have no effect: there is one splitter, and rasters
+  are always read in windows.
 
 Removed
 ~~~~~~~
 
 - The ``experimental`` and ``lazy`` arguments are ignored: there is one
   splitter, and rasters are always read in windows.
-- ``snail split`` and ``snail process`` no longer take ``-x/--experimental`` or
-  ``--lazy-rasters``.
 - ``snail.overlay.parse_bands`` moved to :func:`snail.rasters.parse_bands`.
 - ``snail.intersection.get_cell_indices``, a re-export of the C++ function: use
-  :func:`snail.split <snail.overlay.split>`.
+  :func:`snail.split <snail.operations.split>`.
 - ``snail.tqdm_standin``, and the ``SNAIL_PROGRESS`` progress bar.

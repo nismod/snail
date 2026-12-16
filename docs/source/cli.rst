@@ -80,9 +80,13 @@ the pieces (see :ref:`writing results <overlay-writing-results>`)::
 
     snail process -fs features.csv -rs rasters.csv -z --id-column asset_id
 
-``snail process -z`` names each store as its output, with a ``.zarr``
-extension. ``--id-column`` is required: it names the column identifying each
-piece's feature. ``--coords`` labels pieces in the store by other columns too.
+``snail process -z`` specifies the output zarr store, with a ``.zarr`` extension.
+
+``--id-column`` specifies an id column used to refer to each feature; without it,
+split pieces are only labelled by ``split_id`` and cell indices.
+
+``--coords`` specifies additional columns from the features to include in the zarr
+store as coordinates along the split dimension.
 
 
 Performance options

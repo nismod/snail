@@ -304,7 +304,7 @@ def write_split_dataset(
     path,
     zarr_path,
     *,
-    id_column: str,
+    id_column: str | None = None,
     coords=(),
     index_prefix: str = "cell_",
     chunk_size: int = 65_536,
@@ -320,17 +320,18 @@ def write_split_dataset(
     Parameters
     ----------
     pieces
-        A stream from :func:`snail.overlay <snail.overlay.overlay>` (or a Table, or GeoDataFrame
+        A stream from :func:`snail.overlay <snail.operations.overlay>` (or a Table, or GeoDataFrame
         with value columns), holding ``split_id``, the cell index columns
         and each raster's value column
     path : str | pathlib.Path
         GeoParquet file to write
     zarr_path : str | pathlib.Path
         Zarr store to write, replacing any already there
-    id_column : str
+    id_column : str, optional
         Column identifying each piece's feature. It labels ``split`` in the
         store, with ``split_id`` and the cell indices, so that values can be
-        grouped by feature without reading the GeoParquet file.
+        grouped by feature without reading the GeoParquet file. Without it,
+        ``split`` is labelled by ``split_id`` and the cell indices alone.
     coords : sequence of str
         Other columns to label ``split`` with in the store, such as an
         asset type to select damage curves by. They stay in the file too.
@@ -374,7 +375,8 @@ def write_split_dataset(
     cells = []
     while index_columns(index_prefix, len(cells) // 2)[0] in names:
         cells.extend(index_columns(index_prefix, len(cells) // 2))
-    labels = list(dict.fromkeys([id_column, "split_id", *cells, *coords]))
+    ids = [] if id_column is None else [id_column]
+    labels = list(dict.fromkeys([*ids, "split_id", *cells, *coords]))
     missing = [name for name in labels if name not in names]
     if missing:
         raise ValueError(f"Expected feature columns {missing} to label pieces")
@@ -660,7 +662,7 @@ def read_raster_metadata(source):
 
 
 def extend_rasters_metadata(rasters):
-    """Deprecated: :func:`snail.overlay <snail.overlay.overlay>` reads the grid and bands of rasters
+    """Deprecated: :func:`snail.overlay <snail.operations.overlay>` reads the grid and bands of rasters
 
     Adds "grid_id" and "bands" columns to a rasters table, and returns it
     with the list of distinct grids.
@@ -670,7 +672,7 @@ def extend_rasters_metadata(rasters):
 
 
 def read_rasters(rasters, lazy: bool = False):
-    """Deprecated: use :func:`snail.overlay <snail.overlay.overlay>` or :class:`snail.sampling.RasterSampler`
+    """Deprecated: use :func:`snail.overlay <snail.operations.overlay>` or :class:`snail.sampling.RasterSampler`
 
     Yields ``(raster, band_number, data)`` for each band of each raster in
     a table with "path" and "bands" columns.

@@ -2,7 +2,7 @@
 
 :class:`RasterSampler` reads the values of one or more rasters on one grid at
 the cells a caller asks for, one batch of cells at a time. It is what
-:func:`snail.overlay.overlay_rasters` uses to attribute split features, and
+:func:`snail.overlay <snail.operations.overlay>` uses to attribute pieces, and
 it can be used directly: open it once, then call :meth:`RasterSampler.sample`
 for each batch.
 
@@ -102,7 +102,7 @@ class RasterSampler:
     rasters
         A raster, a list of them, or a DataFrame with a ``path`` column and
         optional ``key`` and ``bands`` columns, as for
-        :func:`snail.overlay.overlay_rasters`. A raster is a path (or GDAL
+        :func:`snail.overlay <snail.operations.overlay>`. A raster is a path (or GDAL
         dataset name), an open rasterio dataset, an xarray DataArray
         (in memory, lazily loaded, or backed by dask or Zarr), or a numpy or
         dask array whose last two axes are rows and columns. All must share

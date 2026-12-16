@@ -124,7 +124,7 @@ def test_shared_dimensions_must_have_the_same_labels(tmp_path, assets):
         )
 
 
-def test_needs_values_and_an_id_column(tmp_path, assets):
+def test_needs_values_and_any_label_columns_given(tmp_path, assets):
     grid = snail.GridDefinition("EPSG:4326", 4, 4, (1, 0, 0, 0, -1, 4))
     split = snail.split(pa.table(assets.to_arrow(geometry_encoding="WKB")), grid)
     with pytest.raises(ValueError, match="raster value columns"):
@@ -215,7 +215,7 @@ def test_process_command_writes_paired_output(
     assert values["flood"].values.tolist() == [0.0, 1.0, 22.0]
 
 
-def test_paired_output_needs_an_id_column_and_geoparquet(
+def test_paired_output_needs_geoparquet_but_not_an_id_column(
     tmp_path, two_band_raster, lines_over_raster
 ):
     features = tmp_path / "lines.gpkg"
@@ -228,12 +228,15 @@ def test_paired_output_needs_an_id_column_and_geoparquet(
         str(two_band_raster),
         "-a",
         "-z",
-        "v.zarr",
+        str(tmp_path / "v.zarr"),
     ]
-    with pytest.raises(SystemExit, match="--id-column"):
-        snail_cli([*base, "-o", str(tmp_path / "p.parquet")])
     with pytest.raises(SystemExit, match="GeoParquet"):
-        snail_cli([*base, "-o", str(tmp_path / "p.gpkg"), "--id-column", "name"])
+        snail_cli([*base, "-o", str(tmp_path / "p.gpkg")])
+
+    snail_cli([*base, "-o", str(tmp_path / "p.parquet")])
+    pieces, values = read_split_dataset(tmp_path / "p.parquet")
+    assert "name" not in values.coords
+    assert values["split_id"].values.tolist() == pieces["split_id"].tolist()
 
 
 def test_missing_id_column_is_a_cli_error(tmp_path, two_band_raster, lines_over_raster):

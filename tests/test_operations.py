@@ -7,7 +7,7 @@ from numpy.testing import assert_array_equal
 from shapely.geometry import MultiLineString, Point
 
 from snail.grid import GridDefinition
-from snail.overlay import overlay, split
+from snail.operations import overlay, split
 
 
 class TestOverlayRaster:

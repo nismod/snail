@@ -271,8 +271,31 @@ def test_split_of_a_geometry_collection_layer(geometry_collection_features, tmp_
 
 
 @pytest.mark.parametrize(
-    "args", [["--experimental", "split"], ["split", "--lazy-rasters"]]
+    "flags, option",
+    [
+        (["--experimental", "split"], "--experimental"),
+        (["split", "--lazy-rasters"], "--lazy-rasters"),
+    ],
 )
-def test_removed_flags_are_rejected(args):
-    with pytest.raises(SystemExit):
-        snail(args)
+def test_removed_flags_warn_and_are_ignored(tmp_path, flags, option):
+    path = tmp_path / "lines.gpkg"
+    gpd.GeoDataFrame(
+        geometry=[LineString([(0.5, 0.5), (2.5, 0.5)])], crs="EPSG:4326"
+    ).to_file(path)
+    output = tmp_path / "split.gpkg"
+    grid = [
+        "--transform",
+        "1",
+        "0",
+        "0",
+        "0",
+        "1",
+        "0",
+        "--width",
+        "4",
+        "--height",
+        "4",
+    ]
+    with pytest.warns(FutureWarning, match=option):
+        snail([*flags, "-f", str(path), "-o", str(output), *grid])
+    assert len(gpd.read_file(output)) == 3

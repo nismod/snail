@@ -6,7 +6,7 @@ from snail import damage_library
 from snail.damages import DirectDamageResult, calculate_direct_damages
 from snail.grid import GridDefinition
 from snail.io import read_features, write_features
-from snail.overlay import (
+from snail.operations import (
     overlay,
     overlay_raster,
     overlay_rasters,

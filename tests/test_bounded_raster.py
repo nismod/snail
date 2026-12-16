@@ -13,7 +13,7 @@ from rasterio.transform import from_origin
 from rasterio.windows import Window
 from shapely.geometry import Point
 
-from snail.overlay import overlay
+from snail.operations import overlay
 from snail.sampling import sample_cells
 
 

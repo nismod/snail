@@ -13,6 +13,7 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.polygon import LinearRing, orient
 from snail.core.intersections import split_linestring as core_split_linestring
 
+import snail
 from snail.grid import GridDefinition
 from snail.intersection import _split_geometries as split_geometries
 from snail.intersection import _split_linestrings as split_linestrings
@@ -394,8 +395,8 @@ def test_aggregate_values_to_grid_sum():
     )
     splits = gpd.GeoDataFrame(
         {
-            "index_i": [0, 0, 2, 1, -1],
-            "index_j": [0, 0, 1, 1, 0],
+            "cell_i_0": [0, 0, 2, 1, -1],
+            "cell_j_0": [0, 0, 1, 1, 0],
             "length_km": [1.0, 2.0, 4.1, 0.0, 99.0],
         },
         geometry=[Point(0, 0)] * 5,
@@ -420,6 +421,17 @@ def test_aggregate_values_to_grid_sum():
     aggregated = aggregate_values_to_grid(splits, "length_km", grid, dtype="int")
     expected = np.array([[3, 0, 0], [0, 0, 4]], dtype="int64")
     assert_array_equal(aggregated, expected)
+
+
+def test_aggregate_values_to_grid_of_split_pieces():
+    grid = GridDefinition.from_extent(0, 0, 2, 1, 1, 1, "EPSG:3857")
+    lines = gpd.GeoDataFrame(
+        geometry=[LineString([(0.5, 0.5), (1.5, 0.5)])], crs=grid.crs
+    )
+    pieces = snail.split(lines, grid)
+    pieces["length"] = pieces.length
+    aggregated = aggregate_values_to_grid(pieces, "length", grid)
+    assert_array_equal(aggregated, [[0.5, 0.5]])
 
 
 def test_core_split_linestring_zero_length_on_corner():

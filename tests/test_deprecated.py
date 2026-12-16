@@ -195,3 +195,22 @@ def test_raster_reading_helpers_warn_and_read(two_band_raster):
             (n, float(d[0, 0])) for _, n, d in snail.io.read_rasters(rasters, lazy=True)
         ]
     assert lazy == read
+
+
+def test_overlay_module_warns_and_keeps_snail_overlay_callable(
+    lines, two_band_raster, monkeypatch
+):
+    import importlib
+    import sys
+
+    import snail
+
+    monkeypatch.delitem(sys.modules, "snail.overlay", raising=False)
+    monkeypatch.setattr(snail, "overlay", snail.overlay)
+    with _deprecated("The snail.overlay module"):
+        module = importlib.import_module("snail.overlay")
+    assert module.overlay_rasters is snail.operations.overlay_rasters
+    # importing the module made snail.overlay refer to it: it still overlays
+    assert snail.overlay is module
+    pieces = snail.overlay(lines.set_crs(4326), {"depth": two_band_raster}, bands=[1])
+    assert len(pieces) == 4

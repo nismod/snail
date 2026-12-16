@@ -30,9 +30,9 @@ relating to raster grids? Here are a couple of examples:
 
 How can I use this? ``snail`` provides two main operations:
 
-- :func:`snail.overlay <snail.overlay.overlay>` splits features and attributes
+- :func:`snail.overlay <snail.operations.overlay>` splits features and attributes
   raster values to each piece.
-- :func:`snail.split <snail.overlay.split>` just splits.
+- :func:`snail.split <snail.operations.split>` just splits.
 
 Every split piece lies within one cell of every grid. It keeps the attributes of the
 split feature, and gains:
@@ -92,13 +92,13 @@ GeoDataFrames and streams
 -------------------------
 
 Given a :class:`geopandas.GeoDataFrame`, :func:`snail.overlay
-<snail.overlay.overlay>` returns a GeoDataFrame. Each piece keeps its feature's
+<snail.operations.overlay>` returns a GeoDataFrame. Each piece keeps its feature's
 index label. A raster with dimensions besides its spatial ones gives a column
 for each element, named ``{key}_{dim}_{label}``: ``depth_band_2``, or
 ``depth_rp_100_epoch_2050``.
 
 Given an Arrow stream (a :class:`pyarrow.RecordBatchReader` or Table) or a path
-to a vector file, :func:`snail.overlay <snail.overlay.overlay>` returns a
+to a vector file, :func:`snail.overlay <snail.operations.overlay>` returns a
 :class:`pyarrow.RecordBatchReader` instead. Nothing is read, split or sampled
 until the reader's batches are read, and only a few batches are held at a time,
 so the input can be larger than memory.
@@ -272,9 +272,9 @@ The geoparquet file holds the pieces' geometry and attributes, a row per piece.
 
 The zarr store holds a variable per raster, with dimensions ``(split, *dims)``,
 row-aligned with the file: the nth piece in the file is ``split = n`` in the
-store. The ``split`` dimension is labelled by ``id_column``, ``split_id`` and
-the raster cell indices, so values can be grouped by feature without reading the
-file. Pass ``coords=`` to label it by other columns too, such as an asset type
+store. The ``split`` dimension is labelled by ``id_column``, if given,
+``split_id`` and the raster cell indices, so values can be grouped by feature
+without reading the file. Pass ``coords=`` to label it by other columns too, such as an asset type
 that might later be used to select damage curves.
 
 Each file records the other's path in their metadata, and
@@ -284,7 +284,7 @@ Each file records the other's path in their metadata, and
 Splitting alone
 ---------------
 
-:func:`snail.split <snail.overlay.split>` takes a :class:`~snail.grid.GridDefinition`, or a list of
+:func:`snail.split <snail.operations.split>` takes a :class:`~snail.grid.GridDefinition`, or a list of
 them, in place of rasters::
 
     from snail.grid import GridDefinition

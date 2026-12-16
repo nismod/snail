@@ -65,7 +65,7 @@ If all worked okay, you should be able to run python and import snail::
 Using snail
 -----------
 
-:func:`snail.overlay <snail.overlay.overlay>` splits vector features (points, lines or polygons) along
+:func:`snail.overlay <snail.operations.overlay>` splits vector features (points, lines or polygons) along
 the cells of raster grids, and attributes each piece the raster values of its
 cell::
 
@@ -79,7 +79,7 @@ cell::
 
 Each piece keeps its feature's columns and index label, and gains a
 ``split_id`` numbering its feature's pieces, its cell in ``cell_i_0`` and
-``cell_j_0``, and a column of values per raster. :func:`snail.split <snail.overlay.split>` splits
+``cell_j_0``, and a column of values per raster. :func:`snail.split <snail.operations.split>` splits
 features along a :class:`~snail.grid.GridDefinition` without reading any
 values.
 

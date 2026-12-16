@@ -1,7 +1,7 @@
 Splitting
 =========
 
-:func:`snail.split <snail.overlay.split>` and :func:`snail.overlay <snail.overlay.overlay>`, and the ``snail`` command, are
+:func:`snail.split <snail.operations.split>` and :func:`snail.overlay <snail.operations.overlay>`, and the ``snail`` command, are
 the way to split most data (see :doc:`overlay`).
 
 This page covers the slightly lower-level implementation details, available in

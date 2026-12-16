@@ -2,7 +2,7 @@ API reference
 =============
 
 The functions most work needs are importable from the ``snail`` package:
-:func:`snail.overlay <snail.overlay.overlay>`, :func:`snail.split <snail.overlay.split>`, :class:`snail.GridDefinition <snail.grid.GridDefinition>`,
+:func:`snail.overlay <snail.operations.overlay>`, :func:`snail.split <snail.operations.split>`, :class:`snail.GridDefinition <snail.grid.GridDefinition>`,
 :class:`snail.RasterSampler <snail.sampling.RasterSampler>` and :func:`snail.sample_cells <snail.sampling.sample_cells>`, and the damage
 functions. Each is documented in the module that defines it.
 
@@ -12,7 +12,7 @@ Splitting and overlays
 .. toctree::
     :maxdepth: 1
 
-    snail.overlay
+    snail.operations
     snail.grid
     snail.rasters
     snail.sampling
