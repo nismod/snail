@@ -1031,6 +1031,27 @@ TEST_CASE("A bounded line's stretch outside the grid is one piece outside it", "
   REQUIRE(!snail::operations::inGrid(pieces.cells[3], grid));
 }
 
+TEST_CASE("Bounded lines with distant endpoints only traverse the grid extent", "[cells]") {
+  snail::grid::Grid grid(2, 2, snail::transform::Affine());
+  constexpr double distance = 1000000000.0;
+  const double y = GENERATE(0.5, 2.5);
+  const double direction = GENERATE(1.0, -1.0);
+  const linestr line = {{-direction * distance, y}, {direction * distance, y}};
+
+  const auto pieces = snail::operations::splitLineStringGrid(line, grid, true);
+
+  if (y > 2.0) {
+    REQUIRE(pieces.size() == 1);
+    REQUIRE(pieces.coordinates == line);
+  } else {
+    REQUIRE(pieces.size() == 4);
+    REQUIRE(pieces.cells[1] == Cell{direction > 0 ? 0 : 1, 0});
+    REQUIRE(pieces.cells[2] == Cell{direction > 0 ? 1 : 0, 0});
+    REQUIRE(pieces.coordinates.front() == line.front());
+    REQUIRE(pieces.coordinates.back() == line.back());
+  }
+}
+
 TEST_CASE("A line along a grid line is in the cell above it", "[cells]") {
   snail::grid::Grid grid(2, 2, snail::transform::Affine());
   linestr line = {{0.5, 1.0}, {1.5, 1.0}};

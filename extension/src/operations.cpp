@@ -15,10 +15,10 @@ namespace snail::operations {
 using geometry::Coord;
 using geometry::Ring;
 
-/// Does any part of a segment, in grid coordinates, touch the grid's extent,
-/// [0, width] x [0, height]? Clips the segment to the extent, as in the
-/// Liang-Barsky algorithm: it touches if anything is left.
-static bool segmentTouchesExtent(const Coord a, const Coord b, const double width, const double height) {
+/// Clip the segment to [0, width] x [0, height] in grid coordinates, using
+/// its original parameterisation (Liang-Barsky).
+static std::optional<std::pair<double, double>> clipSegmentToExtent(const Coord a, const Coord b,
+                                                                    const double width, const double height) {
   double t0 = 0.0;
   double t1 = 1.0;
   // keep the part of the segment where p * t <= q
@@ -42,7 +42,10 @@ static bool segmentTouchesExtent(const Coord a, const Coord b, const double widt
   };
   const double dx = b.x - a.x;
   const double dy = b.y - a.y;
-  return clip(-dx, a.x) && clip(dx, width - a.x) && clip(-dy, a.y) && clip(dy, height - a.y);
+  if (!clip(-dx, a.x) || !clip(dx, width - a.x) || !clip(-dy, a.y) || !clip(dy, height - a.y)) {
+    return std::nullopt;
+  }
+  return std::pair{t0, t1};
 }
 
 bool pointInBounds(const geometry::Coord &pt, const grid::Grid &raster) {
@@ -429,7 +432,8 @@ Coord ringInsidePoint(const Coord *points, std::size_t count, double area2) {
 /// crossings on each axis is known before the walk, so the loop is a merge
 /// of two monotone sequences with no per-crossing sign tests.
 template <class Emit>
-void forEachCrossing(const Coord a, const Coord b, Emit &&emit) {
+void forEachCrossing(const Coord a, const Coord b, Emit &&emit,
+                     const std::optional<std::pair<double, double>> &interval = std::nullopt) {
   const double dx = b.x - a.x;
   const double dy = b.y - a.y;
 
@@ -439,16 +443,24 @@ void forEachCrossing(const Coord a, const Coord b, Emit &&emit) {
   // step keeps the loop free of sign branches.
   const double sx = (dx >= 0) ? 1.0 : -1.0;
   const double sy = (dy >= 0) ? 1.0 : -1.0;
-  double kx = (dx >= 0) ? std::floor(a.x) + 1 : std::ceil(a.x) - 1;
-  double ky = (dy >= 0) ? std::floor(a.y) + 1 : std::ceil(a.y) - 1;
-  long nx = (dx == 0)
-                ? 0
-                : static_cast<long>(std::max(
-                      0.0, sx * (b.x - kx) + (isInteger(b.x) ? 0.0 : 1.0)));
-  long ny = (dy == 0)
-                ? 0
-                : static_cast<long>(std::max(
-                      0.0, sy * (b.y - ky) + (isInteger(b.y) ? 0.0 : 1.0)));
+  auto levels = [&](double start, double end, double delta, double sign) {
+    double first = (sign > 0) ? std::floor(start) + 1 : std::ceil(start) - 1;
+    double last = (sign > 0) ? std::ceil(end) - 1 : std::floor(end) + 1;
+    if (interval) {
+      // Include the nearest integer level just beyond each clipped endpoint.
+      // The emitter filters against the extent using the original segment's
+      // crossing positions, including crossings that snap onto grid corners.
+      const double clipped_first = std::fma(interval->first, delta, start);
+      const double clipped_last = std::fma(interval->second, delta, start);
+      first =
+          (sign > 0) ? std::max(first, std::floor(clipped_first)) : std::min(first, std::ceil(clipped_first));
+      last = (sign > 0) ? std::min(last, std::ceil(clipped_last)) : std::max(last, std::floor(clipped_last));
+    }
+    const long count = (delta == 0) ? 0 : static_cast<long>(std::max(0.0, sign * (last - first) + 1));
+    return std::pair{first, count};
+  };
+  auto [kx, nx] = levels(a.x, b.x, dx, sx);
+  auto [ky, ny] = levels(a.y, b.y, dy, sy);
 
   // Divide rather than multiply by a reciprocal: the crossing positions
   // must come out bit for bit the same as they would from any other
@@ -1206,19 +1218,24 @@ void splitLineStringGrid(CoordSpan coordinates, const grid::Grid &grid,
   nodes.push_back(line.front());
   node_source.push_back(line_source.front());
   for (std::size_t i = 0; i + 1 < line.size(); i++) {
-    const bool segment_intersects_grid =
-        // unsnapped, so that a segment passing a hair outside the grid
-        // stays outside it
-        !bounded ||
-        segmentTouchesExtent(grid.world_to_grid * coordinates[line_source[i]],
-                             grid.world_to_grid * coordinates[line_source[i + 1]], grid.ncols, grid.nrows);
-    forEachCrossing(line[i], line[i + 1], [&](const Coord crossing) {
-      if (segment_intersects_grid &&
-          (!bounded || withinGrid(crossing)) && !(nodes.back() == crossing)) {
+    auto appendCrossing = [&](const Coord crossing) {
+      if ((!bounded || withinGrid(crossing)) && !(nodes.back() == crossing)) {
         nodes.push_back(crossing);
         node_source.push_back(computed);
       }
-    });
+    };
+    if (!bounded) {
+      forEachCrossing(line[i], line[i + 1], appendCrossing);
+    } else if (clipSegmentToExtent(grid.world_to_grid * coordinates[line_source[i]],
+                                   grid.world_to_grid * coordinates[line_source[i + 1]], grid.ncols,
+                                   grid.nrows)) {
+      // Check the original segment first so snapping cannot bring a
+      // segment just outside the extent into it.
+      const auto interval = clipSegmentToExtent(line[i], line[i + 1], grid.ncols, grid.nrows);
+      if (interval) {
+        forEachCrossing(line[i], line[i + 1], appendCrossing, interval);
+      }
+    }
     if (!(nodes.back() == line[i + 1])) {
       nodes.push_back(line[i + 1]);
       node_source.push_back(line_source[i + 1]);

@@ -265,8 +265,8 @@ struct SplitState {
 /// Read one batch from the source and split it, returning nothing once the
 /// source is exhausted.
 ///
-/// A batch can split to no pieces at all - every geometry outside the grid
-/// with bounded splitting, say - and the loop reads on rather than emitting
+/// A batch can split to no pieces at all, for example if all its nonempty
+/// lines collapse to single points. The loop reads on rather than emitting
 /// it, both to spare consumers a batch with nothing in it and because
 /// geopandas cannot read a zero-length GeoArrow array.
 static std::optional<BatchData> nextSplitBatch(SplitState *state) {
