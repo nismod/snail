@@ -1,5 +1,6 @@
 """Paired GeoParquet + Zarr output of an overlay"""
 
+import os
 import threading
 
 import geopandas as gpd
@@ -155,6 +156,83 @@ def test_reader_rejects_files_that_were_not_written_together(tmp_path, assets):
         read_split_dataset(tmp_path / "plain.parquet")
 
 
+def test_reader_rejects_old_store_after_equal_length_rewrite(tmp_path, assets):
+    path = tmp_path / "pieces.parquet"
+    old_store = tmp_path / "old.zarr"
+    write_split_dataset(_stream(assets, _cube()), path, old_store)
+    write_split_dataset(
+        _stream(assets.iloc[::-1], _cube()), path, tmp_path / "new.zarr"
+    )
+
+    with pytest.raises(ValueError, match="was not written with"):
+        read_split_dataset(path, old_store)
+
+
+def test_pair_paths_are_relative_to_their_targets(tmp_path, assets):
+    targets = tmp_path / "targets"
+    targets.mkdir()
+    path, store = tmp_path / "pieces.parquet", tmp_path / "values.zarr"
+    try:
+        path.symlink_to(targets / path.name)
+        store.symlink_to(targets / store.name, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"Cannot create symlinks: {error}")
+    write_split_dataset(_stream(assets, _cube()), path, store, id_column="asset")
+
+    for override in (None, store):
+        pieces, values = read_split_dataset(path, override)
+        assert pieces["asset"].tolist() == values["asset"].values.tolist()
+
+
+def test_boolean_values_distinguish_false_from_missing(tmp_path, assets):
+    path = tmp_path / "pieces.parquet"
+    raster = _cube().isel(epoch=0, rp=0) > 0
+    expected = snail.overlay(assets, raster)["depth"].astype(float).to_numpy()
+    write_split_dataset(_stream(assets, raster), path, tmp_path / "values.zarr")
+
+    _, values = read_split_dataset(path)
+    np.testing.assert_array_equal(values["depth"].values, expected)
+    assert set(values["depth"].values[np.isfinite(expected)]) == {0, 1}
+    assert np.isnan(values["depth"].values).any()
+
+
+def test_paired_writer_requires_arrow_input(tmp_path, assets):
+    path, store = tmp_path / "pieces.parquet", tmp_path / "values.zarr"
+    with pytest.raises(TypeError, match="Pass Arrow features to snail.overlay"):
+        write_split_dataset(snail.overlay(assets, _cube()), path, store)
+    assert not path.exists()
+    assert not store.exists()
+
+
+def test_paired_writer_rejects_overlapping_destinations(tmp_path, assets):
+    path = tmp_path / "pieces.parquet"
+    for store in (path, path / "nested"):
+        with pytest.raises(ValueError, match="distinct and separate"):
+            write_split_dataset(_stream(assets, _cube()), path, store)
+        assert not path.exists()
+
+
+def test_failed_publish_restores_existing_outputs(tmp_path, assets, monkeypatch):
+    path, store = tmp_path / "previous", tmp_path / "new-directory" / "previous"
+    write_split_dataset(_stream(assets, _cube()), path, store, id_column="asset")
+    previous_pieces, _ = read_split_dataset(path)
+    replace = os.replace
+
+    def fail_new_store(source, destination):
+        if destination == store and source.name == "values.zarr":
+            raise OSError("could not publish Zarr")
+        return replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("snail.io.os.replace", fail_new_store)
+        with pytest.raises(OSError, match="could not publish Zarr"):
+            write_split_dataset(_stream(assets.iloc[::-1], _cube()), path, store)
+
+    pieces, values = read_split_dataset(path)
+    assert pieces.equals(previous_pieces)
+    assert values["asset"].values.tolist() == previous_pieces["asset"].tolist()
+
+
 def test_split_command_writes_paired_output(
     tmp_path, two_band_raster, lines_over_raster
 ):
@@ -273,12 +351,15 @@ def _read_ahead_running():
 def test_error_reading_reaches_the_caller(tmp_path, assets):
     batches = list(_stream(assets, _cube(), batch_size=1))
     pieces = _batches_then(batches, RuntimeError("raster unreadable"), [])
+    path, store = tmp_path / "p.parquet", tmp_path / "p.zarr"
+    write_split_dataset(_stream(assets.iloc[:1], _cube()), path, store)
 
     with pytest.raises(RuntimeError, match="raster unreadable"):
-        write_split_dataset(
-            pieces, tmp_path / "p.parquet", tmp_path / "p.zarr", id_column="asset"
-        )
+        write_split_dataset(pieces, path, store, id_column="asset")
     assert not _read_ahead_running()
+    previous_pieces, previous_values = read_split_dataset(path)
+    assert previous_pieces["asset"].tolist() == ["a", "a"]
+    assert previous_values["depth"].sizes["split"] == 2
 
 
 def test_error_writing_stops_reading_ahead(tmp_path, assets):

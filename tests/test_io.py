@@ -1,6 +1,11 @@
+import json
 from pathlib import Path
 
+import geopandas
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pyproj
 import pytest
 import rasterio
 import xarray
@@ -10,11 +15,13 @@ from rasterio.crs import CRS
 import snail
 from snail.grid import GridDefinition
 from snail.io import (
+    arrow_crs,
     is_parquet,
     open_feature_batches,
     read_features,
     read_raster_band_data,
     read_raster_metadata,
+    write_feature_batches,
     write_grid_to_raster,
 )
 
@@ -147,3 +154,42 @@ def test_parquet_without_its_extension_is_read_as_parquet(
         assert batches.read_all().num_rows == 2
     pieces = snail.overlay(unnamed, two_band_raster, bands=[1]).read_all()
     assert pieces.column("two_band").to_pylist() == [0.0, 1.0, 22.0]
+
+
+@pytest.mark.parametrize("encoding", ["WKB", "geoarrow"])
+@pytest.mark.parametrize("crs", ["EPSG:3857", "default", None])
+def test_geoparquet_without_arrow_geometry_metadata(
+    tmp_path, lines_over_raster, encoding, crs
+):
+    input_path = tmp_path / "features.parquet"
+    output_path = tmp_path / "pieces.parquet"
+    expected_crs = "OGC:CRS84" if crs == "default" else crs
+    features = lines_over_raster.set_crs(expected_crs, allow_override=True)
+    features.to_parquet(
+        input_path,
+        geometry_encoding=encoding,
+        schema_version="1.1.0",
+        index=False,
+    )
+    table = pq.read_table(input_path)
+    geo = json.loads(table.schema.metadata[b"geo"])
+    if crs == "default":
+        del geo["columns"][geo["primary_column"]]["crs"]
+    schema = pa.schema(
+        [field.remove_metadata() for field in table.schema],
+        metadata={b"geo": json.dumps(geo).encode()},
+    )
+    table = pa.Table.from_arrays(table.columns, schema=schema)
+    pq.write_table(table, input_path)
+
+    with open_feature_batches(input_path) as source:
+        if expected_crs is None:
+            assert arrow_crs(source.schema) is None
+        else:
+            assert pyproj.CRS.from_user_input(arrow_crs(source.schema)) == expected_crs
+    pieces = snail.split(input_path, GridDefinition(None, 3, 3, (1, 0, 0, 0, 1, 0)))
+    write_feature_batches(pieces, output_path)
+
+    result = geopandas.read_parquet(output_path)
+    assert len(result) >= len(features)
+    assert result.crs == features.crs
