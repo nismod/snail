@@ -56,7 +56,9 @@ A raster can be provided as:
 - an open rasterio dataset;
 - an xarray DataArray, in memory or lazily loaded from Zarr or NetCDF, with or
   without dask;
-- a numpy or dask array. This can be sampled, but has no grid to split along.
+
+Use :func:`snail.sampling.sample_cells` to sample a numpy or dask array
+without a grid.
 
 Give several rasters as:
 
@@ -65,6 +67,9 @@ Give several rasters as:
 - an xarray Dataset (keyed by variable name)
 - :class:`pandas.DataFrame` with a ``path`` column and optional ``key`` and
   ``bands`` columns
+
+If the default keys repeat, give each raster an explicit key in a dict or
+the DataFrame's ``key`` column.
 
 For example::
 
@@ -193,9 +198,12 @@ GeoTIFF holds the file's index of tiles, about 16 bytes a tile: 40 MiB for a
 1 arcsecond global raster in 512-cell tiles. With six such rasters, each thread
 added 250 MB to peak memory.
 
-``max_raster_memory_mb`` (default 256) caps the total size of the read buffers
-held at once, across all threads. Raising has not helped much in testing: from
-64 to 4,096 MiB made no difference to the example above.
+``max_raster_memory_mb`` (default 256) caps the total size of the planned
+windows returned by raster reads across all threads. A backend may decode
+larger blocks or chunks to assemble a window. For example, a Dask window
+covering part of one chunk can still require the entire chunk in memory.
+Changing the budget from 64 to 4,096 MiB made no difference to the example
+above.
 
 Reads are planned in windows that fit the memory budget: the tight window around
 a batch's pieces if at least half its blocks hold a piece, or else only the

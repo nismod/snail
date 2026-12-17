@@ -21,6 +21,7 @@ Tables, GeoDataFrames and vector files can't hold tensor columns usefully, so
 import datetime
 import json
 import re
+from collections import Counter
 from itertools import product
 
 import numpy
@@ -187,6 +188,13 @@ def flatten_tensors(source) -> pyarrow.RecordBatchReader:
         )
     if not plans:
         return source
+    duplicates = sorted(
+        name
+        for name, count in Counter(field.name for field in fields).items()
+        if count > 1
+    )
+    if duplicates:
+        raise ValueError(f"Flattened tensor columns have duplicate names: {duplicates}")
     schema = pyarrow.schema(fields, metadata=source.schema.metadata)
 
     def batches():

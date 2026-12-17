@@ -19,9 +19,10 @@ Added
   or Datasets (with GeoZarr attributes, and any number of dimensions), or numpy
   or dask arrays; several as a list, a dict of ``{key: raster}`` or a
   DataFrame.
-- Raster reads run in several threads (``threads=``), within a total buffer
-  budget (``max_raster_memory_mb=``), and decode only the blocks that hold a
-  piece. The GDAL block cache is limited to 256 MiB while reading, unless
+- Raster reads run in several threads (``threads=``). The window size
+  budget (``max_raster_memory_mb=``) covers planned read windows across
+  threads. Backends can also hold whole decoded blocks or chunks. The
+  GDAL block cache is limited to 256 MiB while reading, unless
   ``GDAL_CACHEMAX`` is set.
 - :func:`snail.io.write_split_dataset` and :func:`~snail.io.read_split_dataset`
   write and read an overlay as a GeoParquet file of pieces paired with a Zarr

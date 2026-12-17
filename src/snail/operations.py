@@ -127,8 +127,8 @@ def overlay(
     rasters
         A raster, or several. A raster is a file path or URL, an open
         rasterio dataset, an xarray DataArray (in memory, or lazily loaded,
-        with or without dask), or a numpy or dask array (sampled, but with no
-        grid to split along). Give several as:
+        with or without dask). Use :func:`snail.sampling.sample_cells` for
+        numpy or dask arrays without a grid. Give several as:
 
         - a list, keyed by file name stem (or DataArray name);
         - a dict of ``{key: raster}``;
@@ -137,15 +137,17 @@ def overlay(
           ``key`` and ``bands`` columns.
     bands : optional
         Labels along the ``band`` dimension to read: band numbers for a
-        raster file, as a list or as text such as ``"1,2"``. Applies to
+        raster file, or coordinate labels for a DataArray. Give a list or
+        comma-separated text such as ``"1,2"``. Applies to
         every raster that doesn't select its own, in a ``bands`` column
         (default: all bands).
     threads : int, optional
         Threads reading raster windows (default:
         :func:`snail.sampling.default_threads`)
     max_raster_memory_mb : float
-        Total size, in MiB, of the raster read buffers held at once, across
-        all threads. The GDAL block cache is separate, and limited to
+        Total size, in MiB, of the planned windows returned by raster reads,
+        across all threads. Backends can also hold decoded blocks or chunks.
+        The GDAL block cache is separate, and limited to
         :data:`snail.sampling.GDAL_CACHE_MB` unless ``GDAL_CACHEMAX`` is set.
     nodata : {"null", "keep"}
         Whether cells holding a raster's nodata value (or NaN, in a
@@ -172,8 +174,8 @@ def overlay(
         each element, named ``{key}_{dim}_{label}``: ``depth_band_2``, or
         ``depth_rp_100_epoch_2050`` (see :func:`snail.tensors.flat_names`).
 
-        Pieces outside a raster, and cells holding nodata, are null (NaN in
-        a GeoDataFrame).
+        Pieces outside a raster are null (NaN in a GeoDataFrame). Cells
+        holding nodata are also null when ``nodata="null"``.
     """
     if max_raster_memory_mb <= 0:
         raise ValueError("max_raster_memory_mb must be positive")
@@ -214,6 +216,8 @@ def overlay(
 def _apply(features, stage, batch_size):
     """Run a stage on features, giving a GeoDataFrame back for a GeoDataFrame"""
     if isinstance(features, geopandas.GeoDataFrame):
+        if _ROW in features.columns:
+            raise ValueError(f"Feature column {_ROW!r} is reserved for row tracking")
         table = pyarrow.table(features.to_arrow(index=False, geometry_encoding="WKB"))
         table = table.append_column(_ROW, pyarrow.array(numpy.arange(len(features))))
         result = flatten_tensors(stage(arrow_reader(table, batch_size))).read_all()
@@ -286,9 +290,9 @@ def _sample_stage(source, samplers, *, threads) -> pyarrow.RecordBatchReader:
                 ]
                 yield pyarrow.RecordBatch.from_arrays(arrays, schema=schema)
         finally:
+            pool.shutdown(wait=True)
             for sampler in samplers.values():
                 sampler.close()
-            pool.shutdown(wait=True)
 
     return pyarrow.RecordBatchReader.from_batches(schema, batches())
 

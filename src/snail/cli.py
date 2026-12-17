@@ -166,7 +166,7 @@ def snail(args=None):
         "--max-raster-memory-mb",
         type=float,
         default=256,
-        help="Total MiB of raster read buffers, across threads (default: 256)",
+        help="Total MiB of planned raster read windows across threads (default: 256)",
     )
     parser_split.add_argument(
         "--threads",
@@ -227,7 +227,7 @@ def snail(args=None):
         "--max-raster-memory-mb",
         type=float,
         default=256,
-        help="Total MiB of raster read buffers, across threads (default: 256)",
+        help="Total MiB of planned raster read windows across threads (default: 256)",
     )
     parser_process.add_argument(
         "--threads",

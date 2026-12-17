@@ -14,6 +14,7 @@ from geopandas.testing import assert_geodataframe_equal
 from shapely.geometry import LineString, Point
 
 import snail
+import snail.splitting
 from snail.grid import GridDefinition
 from snail.io import write_feature_batches
 from snail.sampling import sample_cells
@@ -228,6 +229,48 @@ def test_split_stream_has_stable_empty_schema(lines_over_raster):
 
     assert reader.schema.names[-3:] == ["split_id", "cell_i_0", "cell_j_0"]
     assert reader.read_all().num_rows == 0
+
+
+def test_split_batches_an_input_table(monkeypatch):
+    points = gpd.GeoDataFrame(geometry=[Point(0.5, 3.5)] * 5, crs=GRID.crs)
+    table = pa.table(points.to_arrow())
+    input_batch_sizes = []
+    as_wkb = snail.splitting._as_wkb
+
+    def record_input_size(column, field):
+        input_batch_sizes.append(len(column))
+        return as_wkb(column, field)
+
+    monkeypatch.setattr(snail.splitting, "_as_wkb", record_input_size)
+
+    assert snail.split(table, GRID, batch_size=2).read_all().num_rows == 5
+    assert input_batch_sizes == [2, 2, 1]
+
+
+@pytest.mark.parametrize("name", ["split_id", "cell_i_0", "cell_j_0", "__snail_row__"])
+def test_split_rejects_colliding_feature_columns(name):
+    points = gpd.GeoDataFrame({name: [10]}, geometry=[Point(0.5, 3.5)], crs=GRID.crs)
+
+    with pytest.raises(ValueError, match=name):
+        snail.split(points, GRID)
+
+
+def test_overlay_rejects_flattened_column_matching_feature_column():
+    points = gpd.GeoDataFrame(
+        {"depth_rp_10": [10]}, geometry=[Point(0.5, 3.5)], crs=GRID.crs
+    )
+    data = _cube().isel(epoch=0, drop=True)
+
+    with pytest.raises(ValueError, match="duplicate names.*depth_rp_10"):
+        snail.overlay(points, data)
+
+
+def test_flattened_raster_labels_must_remain_distinct():
+    points = gpd.GeoDataFrame(geometry=[Point(0.5, 3.5)], crs=GRID.crs)
+    data = _cube().isel(epoch=0, drop=True).assign_coords(rp=["a/b", "a-b", "c"])
+
+    with pytest.raises(ValueError, match="duplicate names.*depth_rp_a-b"):
+        snail.overlay(points, data)
 
 
 def test_split_drops_null_geometries():

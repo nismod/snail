@@ -87,8 +87,13 @@ def split_schema(schema, index_names):
     declares no covering.
     """
     geometry = geometry_field(schema)
-    replaced = {"split_id", *(name for names in index_names for name in names)}
-    dropped = replaced | _covering_columns(schema)
+    added = {"split_id", *(name for names in index_names for name in names)}
+    collisions = added.intersection(schema.names)
+    if collisions:
+        raise ValueError(
+            f"Split columns already exist in features: {sorted(collisions)}"
+        )
+    dropped = _covering_columns(schema)
     fields = [
         _wkb_field(field) if field.name == geometry.name else field
         for field in schema
@@ -274,7 +279,7 @@ def split_stream(
     grids = list(grids)
     if not grids:
         raise ValueError("Expected at least one grid to split along")
-    source = arrow_reader(features)
+    source = arrow_reader(features, batch_size=split_batch_size)
     field = geometry_field(source.schema)
     index_names = [index_columns(index_prefix, n) for n in range(len(grids))]
     output_schema = split_schema(source.schema, index_names)

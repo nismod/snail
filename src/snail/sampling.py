@@ -17,7 +17,7 @@ import math
 import os
 import threading
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import pairwise
@@ -118,8 +118,10 @@ class RasterSampler:
         per thread. Other lazily loaded rasters are read in the calling
         thread, and arrays in memory are indexed directly.
     max_raster_memory_mb
-        Total size of the read buffers held at once, in MiB, across threads.
-        The GDAL block cache is separate: see :data:`GDAL_CACHE_MB`.
+        Total size of the planned windows returned by raster reads, in MiB,
+        across threads. Backends may decode whole blocks or chunks to read
+        part of a window, using additional memory. The GDAL block cache is
+        separate: see :data:`GDAL_CACHE_MB`.
     nodata
         ``"null"`` (the default) masks cells holding a raster's nodata value,
         and NaN in an xarray raster; ``"keep"`` returns them as read.
@@ -303,20 +305,27 @@ class RasterSampler:
             out[index][numpy.ix_(cells, columns)] = data[:, rows, cols].T
 
         futures = []
-        if pooled:
-            futures = [
-                self._pool.submit(lambda t=task: read(t, self._thread_dataset(t[0])))
-                for task in tasks
-                if self.sources[task[0]].pooled
-            ]
         try:
+            if pooled:
+                for task in tasks:
+                    if self.sources[task[0]].pooled:
+                        futures.append(
+                            self._pool.submit(
+                                lambda t=task: read(t, self._thread_dataset(t[0]))
+                            )
+                        )
             for task in tasks:
                 source = self.sources[task[0]]
                 if not (pooled and source.pooled):
                     read(task, source.calling_thread_dataset())
-        finally:
             for future in futures:
                 future.result()
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            # Running tasks may still be using dataset handles and output arrays.
+            wait(futures)
+            raise
 
     def _thread_dataset(self, index):
         """The dataset a reader thread reads source ``index`` through"""
@@ -423,6 +432,15 @@ class _RasterioSource:
     @classmethod
     def _from_dataset(cls, dataset, key, bands, given, reopen_name):
         indexes = tuple(dataset.indexes)
+        if bands is not None:
+            try:
+                bands = tuple(
+                    int(band) if isinstance(band, str) else band for band in bands
+                )
+            except ValueError as error:
+                raise ValueError(
+                    "Rasterio band selections must use band numbers"
+                ) from error
         selected = _band_selection(indexes, bands)
         nodatavals = getattr(dataset, "nodatavals", None) or (None,) * len(indexes)
         grid = None
@@ -528,26 +546,21 @@ class _ArraySource:
             y_dim, x_dim = "y", "x"
             data = xarray.DataArray(raster, dims=(*names, y_dim, x_dim))
         scalar_coords = {}
-        if bands is not None:
-            if "band" not in data.dims:
-                if tuple(bands) != (1,):
-                    raise ValueError(
-                        f"Raster {key!r} has no band dimension to select "
-                        f"bands {list(bands)} from; its dimensions are "
-                        f"{list(data.dims)}"
-                    )
-            else:
-                labels = (
-                    data["band"].values
-                    if "band" in data.coords
-                    else numpy.arange(1, data.sizes["band"] + 1)
-                )
-                selected = _band_selection(labels.tolist(), bands)
+        if "band" in data.dims:
+            if "band" not in data.coords:
+                data = data.assign_coords(band=numpy.arange(1, data.sizes["band"] + 1))
+            if bands is not None:
+                selected = _band_selection(data["band"].values, bands)
                 data = data.isel(band=selected)
-        if "band" in data.dims and data.sizes["band"] == 1:
-            label = data["band"].values[0] if "band" in data.coords else 1
-            scalar_coords["band"] = label
-            data = data.isel(band=0, drop=True)
+            if data.sizes["band"] == 1:
+                scalar_coords["band"] = data["band"].values[0]
+                data = data.isel(band=0, drop=True)
+        elif bands is not None and tuple(bands) != (1,):
+            raise ValueError(
+                f"Raster {key!r} has no band dimension to select "
+                f"bands {list(bands)} from; its dimensions are "
+                f"{list(data.dims)}"
+            )
         dims = tuple(d for d in data.dims if d not in (y_dim, x_dim))
         data = data.transpose(*dims, y_dim, x_dim)
         coords = {
@@ -609,7 +622,7 @@ class _ArraySource:
         columns = list(range(self.size))
         yield self.data.dtype.itemsize * self.size, self.block_shape, columns
 
-    def read_window(self, columns, window, _dataset):
+    def read_window(self, _columns, window, _dataset):
         y_dim, x_dim = self.data.dims[-2:]
         selected = self.data.isel(
             {
@@ -622,7 +635,7 @@ class _ArraySource:
             # thread pool would only compete with it
             selected = selected.compute(scheduler="synchronous")
         values = numpy.asarray(selected.values)
-        return values.reshape(self.size, *values.shape[-2:])[columns]
+        return values.reshape(self.size, *values.shape[-2:])
 
     def nodata_mask(self, values) -> numpy.ndarray:
         if self.data.dtype.kind == "f":

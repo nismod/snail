@@ -1,3 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
 import dask.array as da
 import geopandas as gpd
 import numpy as np
@@ -190,6 +193,45 @@ def test_open_dataset_is_reopened_in_reader_threads(grid_raster):
     assert values.tolist() == [data[3, 1], data[4, 2]]
 
 
+def test_failed_read_waits_for_other_workers_before_closing(grid_raster, monkeypatch):
+    path, _ = grid_raster
+    started = Event()
+    draining = Event()
+    release = Event()
+    read_window = snail.sampling._RasterioSource.read_window
+    wait = snail.sampling.wait
+
+    def read(source, columns, window, dataset):
+        if source.key == "failure":
+            assert started.wait(5)
+            raise OSError("failed raster read")
+        started.set()
+        assert release.wait(5)
+        assert not dataset.closed
+        return read_window(source, columns, window, dataset)
+
+    def drain(futures):
+        draining.set()
+        return wait(futures)
+
+    monkeypatch.setattr(snail.sampling._RasterioSource, "read_window", read)
+    monkeypatch.setattr(snail.sampling, "wait", drain)
+    sampler = RasterSampler({"failure": path, "blocked": path}, threads=2)
+    with ThreadPoolExecutor(2) as pool:
+        sampler.open(pool)
+        with ThreadPoolExecutor(1) as caller:
+            future = caller.submit(sampler.sample, [0], [0])
+            try:
+                assert draining.wait(5)
+                assert not future.done()
+                assert all(not dataset.closed for dataset in sampler._opened)
+            finally:
+                release.set()
+            with pytest.raises(OSError, match="failed raster read"):
+                future.result(timeout=5)
+        sampler.close()
+
+
 def test_in_memory_dataset_is_read_in_calling_thread():
     data = np.arange(16, dtype=np.uint8).reshape(1, 4, 4)
     with MemoryFile() as memory:
@@ -313,6 +355,24 @@ def test_dask_array_raster_is_read_by_window():
     assert sample.values.tolist() == [[35, 71], [0, 36]]
 
 
+def test_dask_window_can_decode_a_chunk_larger_than_the_window_budget():
+    values = np.arange(16 * 16, dtype="uint8").reshape(16, 16)
+    decoded_shapes = []
+
+    def record_chunk(chunk):
+        decoded_shapes.append(chunk.shape)
+        return chunk
+
+    raster = da.from_array(values, chunks=(16, 16)).map_blocks(
+        record_chunk, meta=np.empty((0, 0), dtype=values.dtype)
+    )
+
+    sample = sample_cells(raster, [1], [2], threads=1, max_raster_memory_mb=16 / 2**20)
+
+    assert sample.values.tolist() == [values[2, 1]]
+    assert decoded_shapes == [(16, 16)]
+
+
 def test_array_raster_masks_nan_and_its_nodata_value():
     cube = _cube().isel(epoch=0, rp=0).astype(np.float32)
     cube[0, 0] = np.nan
@@ -344,6 +404,25 @@ def test_bands_select_along_the_band_dimension():
 def test_bands_need_a_band_dimension():
     with pytest.raises(ValueError, match="no band dimension"):
         sample_cells(_cube(), [0], [0], bands=[2])
+
+
+def test_implicit_band_numbers_survive_selection():
+    data = _cube().isel(epoch=0).rename(rp="band").drop_vars("band")
+
+    sample = sample_cells(data, [0], [0], bands=[2])
+
+    assert sample.coords == {"band": 2}
+    assert sample.values.tolist() == [data.values[1, 0, 0]]
+
+
+def test_string_band_labels_survive_selection():
+    data = _cube().isel(epoch=0).rename(rp="band")
+    data = data.assign_coords(band=["red", "01", "blue"])
+
+    sample = sample_cells(data, [0], [0], bands=["01", "red"])
+
+    assert sample.coords["band"].tolist() == ["01", "red"]
+    assert sample.values.tolist() == [[data.values[1, 0, 0], data.values[0, 0, 0]]]
 
 
 def test_array_raster_grid_matches_its_coordinates():

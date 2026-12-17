@@ -96,8 +96,8 @@ Both commands take:
 
 - ``--threads``: threads reading raster windows (default: half the CPUs,
   between 1 and 4);
-- ``--max-raster-memory-mb``: total size of the raster read buffers, across
-  threads (default: 256);
+- ``--max-raster-memory-mb``: total size of planned raster read windows across
+  threads (default: 256 MiB);
 - ``--batch-size``: features read at a time, and pieces targeted per batch
   (default: 65,536). A feature's pieces stay in one batch, so one large
   feature can exceed it.

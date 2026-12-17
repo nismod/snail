@@ -58,15 +58,13 @@ def normalise_rasters(rasters, bands=None) -> pandas.DataFrame:
 
     if "key" not in df.columns:
         colnames = sorted(set(df.columns) - {"path", "bands"})
-        keys = [_format_key(row, colnames) for _, row in df.iterrows()]
-
-        if len(set(keys)) != len(keys):
-            # duplicate filename stems - fall back to full paths as keys
-            keys = [raster_key(p) for p in df.path]
-        df["key"] = keys
+        df["key"] = [_format_key(row, colnames) for _, row in df.iterrows()]
     duplicated = df["key"][df["key"].duplicated()].unique()
     if len(duplicated):
-        raise ValueError(f"Raster keys must be unique; repeated: {list(duplicated)}")
+        raise ValueError(
+            f"Raster keys must be unique; repeated: {list(duplicated)}. "
+            "Supply explicit, unique keys in a mapping or a 'key' column."
+        )
 
     if "bands" in df.columns:
         df["bands"] = object_column([parse_bands(own) for own in df["bands"]])
@@ -121,21 +119,28 @@ def object_column(values) -> numpy.ndarray:
 
 
 def parse_bands(value) -> tuple | None:
-    """Parse a band numbers value to a tuple of ints
+    """Parse a single label, a sequence of labels, or comma-separated text
 
-    Accepts an int, a comma-separated string ("1,2,3"), or a list/tuple of
-    ints. Returns None for missing values (None or NaN), meaning "all bands".
+    A list or tuple preserves its labels, including strings such as "01".
+    Text such as "1,2,3" is parsed as integer labels, while non-numeric
+    tokens such as "red" are kept as strings. Missing inputs mean all bands.
     """
-    if value is None:
+    if value is None or value is pandas.NA:
         return None
     if isinstance(value, (list, tuple)):
-        return tuple(int(b) for b in value)
-    if isinstance(value, float):
-        if pandas.isna(value):
-            return None
-        return (int(value),)
-    if isinstance(value, str) and not value.strip():
+        return tuple(value)
+    if isinstance(value, (float, numpy.floating)) and pandas.isna(value):
         return None
     if isinstance(value, str):
-        return tuple(int(b) for b in value.split(","))
-    return (int(value),)
+        if not value.strip():
+            return None
+        labels = []
+        for token in value.split(","):
+            token = token.strip()
+            try:
+                label = int(token)
+            except ValueError:
+                label = token
+            labels.append(label)
+        return tuple(labels)
+    return (value,)

@@ -67,6 +67,11 @@ def test_keys_must_be_unique(two_band_raster):
         normalise_rasters(pd.DataFrame({"key": ["x"]}))
 
 
+def test_duplicate_default_keys_require_explicit_keys():
+    with pytest.raises(ValueError, match="Supply explicit, unique keys"):
+        normalise_rasters(["a/depth.tif", "b/depth.tif"])
+
+
 def test_sampler_takes_the_same_forms():
     dataset = xr.Dataset({"depth": _layer("depth"), "speed": _layer("speed")})
 
