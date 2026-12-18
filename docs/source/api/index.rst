@@ -17,6 +17,7 @@ Splitting and overlays
     snail.rasters
     snail.sampling
     snail.tensors
+    snail.measurement
 
 Damages and networks
 --------------------

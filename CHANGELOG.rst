@@ -18,6 +18,8 @@ Added
   asset, group and total damages from the same samples and skips splits
   with known zero damage before sampling. The damage API also supports
   grouped models, layer namespaces and optional NaN propagation.
+- :mod:`snail.measurement` measures geometry length and area, calculates
+  each split's share of its asset, and checks conservation of split measures.
 - :func:`snail.split <snail.operations.split>` and :func:`snail.overlay
   <snail.operations.overlay>` split features along grids, and attribute raster
   values, for any geometry type. Given a GeoDataFrame they return a
