@@ -10,6 +10,10 @@ and simplifies the API.
 Added
 ~~~~~
 
+- :class:`snail.damages.DamageModel` and
+  :func:`snail.damages.sample_direct_damages` generate lazy xarray samples
+  over asset splits, events and scenario dimensions. Local draws are keyed
+  by asset so the same sample can be followed across scenarios.
 - :func:`snail.split <snail.operations.split>` and :func:`snail.overlay
   <snail.operations.overlay>` split features along grids, and attribute raster
   values, for any geometry type. Given a GeoDataFrame they return a
@@ -101,6 +105,12 @@ These warn with a ``FutureWarning``, and will be removed in 0.8:
 Removed
 ~~~~~~~
 
+- ``calculate_direct_damages`` and ``DirectDamageResult`` at the package and
+  ``snail.damages`` module levels. Build an exposure dataset with
+  ``intensity``, ``quantity`` and ``asset_id`` and call
+  :func:`snail.damages.sample_direct_damages` once. Use
+  :func:`snail.damages.sum_by_asset` or sum over ``split`` to aggregate samples,
+  then call :func:`snail.damages.summarise_samples` for quantiles.
 - The ``experimental`` and ``lazy`` arguments are ignored: there is one
   splitter, and rasters are always read in windows.
 - ``snail.overlay.parse_bands`` moved to :func:`snail.rasters.parse_bands`.

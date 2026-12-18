@@ -518,11 +518,13 @@ def _interpolate(h, xs, ys, k, below, above):  # pragma: no cover (compiled)
         return below
     if h > xs[k - 1]:
         return above
-    if k == 1:
-        return ys[0]
     m = 1
-    while xs[m] < h:  # xs[m - 1] < h <= xs[m]
+    # Match the curve evaluator at repeated knots by using the last value
+    # at the threshold and interpolating towards the next distinct knot.
+    while m < k and xs[m] <= h:
         m += 1
+    if m == k or xs[m - 1] == h:
+        return ys[m - 1]
     w = (h - xs[m - 1]) / (xs[m] - xs[m - 1])
     return ys[m - 1] + w * (ys[m] - ys[m - 1])
 
@@ -673,6 +675,7 @@ def sample_direct_damages(
     n_samples: Annotated[_Int, Field(gt=0)] = 1000,
     seed: Annotated[_Int, Field(ge=0, lt=2**64)],
     systemic_key: Annotated[_Int, Field(ge=-(2**63), lt=2**64)] | None = None,
+    event_dim: Hashable = "event",
 ) -> xarray.Dataset:
     """Sample direct damages of asset splits under the uncertainty model.
 
@@ -688,12 +691,12 @@ def sample_direct_damages(
         Asset splits, with:
 
         - ``intensity``, the central hazard intensity, with dimensions
-          ``split`` and ``event`` and any others, for example ``scenario``.
+          ``split``, the event dimension, and any others, for example ``scenario``.
           Must be finite and non-negative: the caller decides what missing
           data means.
         - ``quantity``, the non-negative quantity of each split in the units
           of the cost (count, length or area), on a subset of the dimensions
-          of ``intensity`` other than ``event``.
+          of ``intensity`` other than the event dimension.
         - ``asset_id``, the identifier of each split's asset, on ``split``.
           Identifiers key the asset's random draws, so must be stable.
 
@@ -711,6 +714,9 @@ def sample_direct_damages(
         across asset types, layers and hazards). With an integer they also
         depend on the key, so for example a different key per asset type
         gives independent systemic draws per type.
+    event_dim : hashable, default "event"
+        Name of the intensity dimension containing hazard events, for example
+        ``"return_period"``. The result retains that name.
 
     Returns
     -------
@@ -760,12 +766,16 @@ def sample_direct_damages(
         if name not in exposure.variables:
             raise ValueError(f"exposure must have a {name} variable")
     intensity, quantity = exposure["intensity"], exposure["quantity"]
-    if not {"split", "event"} <= set(intensity.dims):
-        raise ValueError("intensity must have dimensions split and event")
+    if event_dim in {"split", "sample"}:
+        raise ValueError("event_dim must differ from split and sample")
+    if not {"split", event_dim} <= set(intensity.dims):
+        raise ValueError(f"intensity must have dimensions split and {event_dim}")
     if exposure["asset_id"].dims != ("split",):
         raise ValueError("asset_id must have dimension split")
-    if not set(quantity.dims) <= set(intensity.dims) - {"event"}:
-        raise ValueError("quantity dimensions must be intensity dimensions, not event")
+    if not set(quantity.dims) <= set(intensity.dims) - {event_dim}:
+        raise ValueError(
+            "quantity dimensions must be intensity dimensions except event_dim"
+        )
     for array in (intensity, quantity):
         if not array.chunks:  # in memory
             _check_values(array.values, array.name)
@@ -773,11 +783,11 @@ def sample_direct_damages(
     asset_id = exposure["asset_id"].values  # labels, in memory
     key = xarray.DataArray(_asset_keys(asset_id), dims="split")
     sampler = _Sampler(model, n_samples, seed, systemic_key)
-    other = intensity.sizes.keys() - {"split", "event"}
+    other = intensity.sizes.keys() - {"split", event_dim}
     values_per_split = n_samples * intensity.size // max(1, intensity.sizes["split"])
     split_chunk = max(1, _CHUNK_VALUES // max(1, values_per_split))
     chunks = {"split": _split_chunks(asset_id, split_chunk)}
-    chunks |= dict.fromkeys(other | {"event"}, -1)
+    chunks |= dict.fromkeys(other | {event_dim}, -1)
 
     def chunked(array):  # data only: coordinates stay as given
         array = array.drop_vars(array.coords)
@@ -787,8 +797,8 @@ def sample_direct_damages(
         sampler.damage_fraction,
         chunked(intensity),
         chunked(key),
-        input_core_dims=[["event"], []],
-        output_core_dims=[["event", "sample"]],
+        input_core_dims=[[event_dim], []],
+        output_core_dims=[[event_dim, "sample"]],
         dask="parallelized",
         output_dtypes=[float],
         dask_gufunc_kwargs={"output_sizes": {"sample": n_samples}},

@@ -95,6 +95,34 @@ def _sample(exposure, model=None, n_samples=500, seed=42, **kwargs):
     ).compute()
 
 
+def test_package_exports_are_defined():
+    assert {name for name in snail.__all__ if not hasattr(snail, name)} == set()
+
+
+@pytest.mark.parametrize("knots", [[0.0, 1.0, 1.0, 2.0], [0.0, 0.0, 1.0, 2.0]])
+def test_sampled_curve_matches_evaluator_at_repeated_knots(knots):
+    curve = _curve(knots, [0.0, 0.2, 0.8, 1.0])
+    exposure = _exposure([[0.0, 0.5, 1.0, 1.5, 2.0]], ["a"], [1.0])
+    samples = _sample(exposure, _model({"curve": curve}), n_samples=1)
+    assert_allclose(
+        samples.damage_fraction.isel(sample=0),
+        curve.damage_fraction(exposure.intensity.values),
+    )
+
+
+def test_event_dimension_can_be_the_return_period_coordinate(exposure):
+    renamed = exposure.swap_dims({"event": "return_period"})
+    samples = _sample(renamed, event_dim="return_period")
+    reference = _sample(exposure)
+    xarray.testing.assert_equal(
+        samples.damage_cost, reference.damage_cost.swap_dims({"event": "return_period"})
+    )
+    xarray.testing.assert_allclose(
+        expected_annual_damage(samples.damage_cost, dim="return_period"),
+        expected_annual_damage(reference.damage_cost),
+    )
+
+
 def test_returns_lazy_samples_with_documented_dimensions(exposure):
     model = _model(**FULL_UNCERTAINTY)
     lazy = sample_direct_damages(exposure, model, n_samples=500, seed=42)

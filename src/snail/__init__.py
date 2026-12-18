@@ -30,10 +30,8 @@ except PackageNotFoundError:
 # overlay_raster, overlay_rasters and split_features are deprecated in 0.7
 __all__ = [
     "DamageModel",
-    "DirectDamageResult",
     "GridDefinition",
     "RasterSampler",
-    "calculate_direct_damages",
     "damage_library",
     "expected_annual_damage",
     "overlay",
