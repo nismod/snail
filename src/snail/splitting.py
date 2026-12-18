@@ -271,6 +271,9 @@ def split_stream(
     ``{index_prefix}i_{n}`` and ``{index_prefix}j_{n}``, its cell on the nth
     grid, or -1 for both outside that grid. Null geometries are dropped.
 
+    Output batches can end within a feature's pieces. The ``split_id``
+    sequence for that feature continues across the batch boundary.
+
     With ``bounded=True``, lines are cut only within a grid: a part outside
     it is left whole, not cut at every gridline it would cross.
     """

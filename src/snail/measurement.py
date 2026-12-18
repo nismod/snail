@@ -98,9 +98,12 @@ def measure_splits(
 
     ``totals`` gives the length or area of each unsplit asset, indexed by
     asset identifier (see :func:`asset_totals`). Pass it so that shares are
-    of the whole asset even if part of it has no split, as for a polygon
-    partly outside the grid; shares of such an asset sum to less than one.
-    Without it, shares are of the total over each asset's splits.
+    of the whole asset even if some pieces have been filtered out.
+
+    When measuring an Arrow stream batch by batch, gather all pieces of
+    each asset before calling this function. Without a positive parent
+    total, the share uses the sum of measures or the piece count in the
+    input frame. An existing ``split_id`` is preserved.
     """
     splits = splits.copy()
     if SPLIT_ID not in splits:
