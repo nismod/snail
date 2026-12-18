@@ -1,41 +1,42 @@
-Splitting large datasets
-=========================
+Splitting
+=========
 
-For most tasks, ``snail split`` and ``snail process`` commands should just work.
-Or, using the Python functions :func:`snail.intersection.split_linestrings`,
-:func:`~snail.intersection.split_polygons` and
-:func:`~snail.intersection.split_geometries` you can pass in a
-:class:`~geopandas.GeoDataFrame` of geometries and get a split one back.
+:func:`snail.split <snail.operations.split>` and :func:`snail.overlay <snail.operations.overlay>`, and the ``snail`` command, are
+the way to split most data (see :doc:`overlay`).
 
-This page goes into more of the implementation details, which might help if you
-want to split a source that is not already loaded as a GeoDataFrame - for
-example, a GeoParquet file bigger than available memory - or if you are working
-directly against the compiled extension.
+This page covers the slightly lower-level implementation details, available in
+:mod:`snail.core.intersections`.
 
 How a split runs
 -----------------
 
 The splitting logic is all implemented in a C++ extension, which is compiled and
-made available to Python as :module:`snail.core.intersections`.
+made available to Python as :mod:`snail.core.intersections`.
 
 Geometries are passed into the C++ extension as `GeoArrow
 <https://geoarrow.org/>`_, using the `Arrow C stream interface
 <https://arrow.apache.org/docs/format/CStreamInterface.html>`_: the extension
 pulls one batch of geometries at a time, splits it, and hands the pieces back
-the same way, as a stream of record batches. Nothing is split until that stream
-is read, and only one batch of the source is ever held at once - so it should be
-possible for a file larger than memory to be split by a consumer that takes
-the results as they come, without loading the whole thing first.
+the same way, as a stream of record batches.
+
+When that stream is read, only one batch of the source is ever held at once - so
+it should be possible for a file larger than memory to be split by a consumer
+that takes the results as they come, without loading the whole thing first.
 
 :func:`snail.core.intersections.split_linestrings`,
 :func:`~snail.core.intersections.split_polygons` and
 :func:`~snail.core.intersections.split_geometries` accept the geometries from
 *any* object implementing the Arrow PyCapsule stream interface
 (``__arrow_c_stream__``) or the single-array interface (``__arrow_c_array__``,
-read as a stream of one batch) - a :class:`pyarrow.ChunkedArray`,
-:class:`~pyarrow.Table` or :class:`~pyarrow.RecordBatchReader`, a GeoParquet or
-:class:`pyarrow.dataset.Dataset` reader, or :meth:`GeoSeries.to_arrow()
-<geopandas.GeoSeries.to_arrow>`.
+read as a stream of one batch).
+
+This could be:
+
+* :class:`pyarrow.ChunkedArray`,
+* :class:`~pyarrow.Table`
+* :class:`~pyarrow.RecordBatchReader`
+* GeoParquet or :class:`pyarrow.dataset.Dataset` reader
+* :meth:`GeoSeries.to_arrow() <geopandas.GeoSeries.to_arrow>`.
 
 Geometry encoding
 -----------------
@@ -45,15 +46,14 @@ can be read:
 
 **Native** - ``geoarrow.linestring``, ``geoarrow.polygon`` - keeps the
 coordinates in Arrow buffers. They may be interleaved (as geopandas exports
-them) or separated into x and y arrays (as GeoParquet stores them), in two or
-more dimensions; splitting works on x and y dimensions, so a z or m co-ordinates
+them) or separated into X and Y arrays (as GeoParquet stores them), in two or
+more dimensions; splitting works on X and Y dimensions, so Z or M coordinates
 are stepped over.
 
-**Well-known binary** - ``geoarrow.wkb`` - holds each geometry as a
-serialised blob, which has to be decoded on the way in. This is what
-:meth:`GeoDataFrame.to_parquet() <geopandas.GeoDataFrame.to_parquet>`
-writes unless told otherwise, so it is what a GeoParquet file usually
-contains.
+**Well-known binary** - ``geoarrow.wkb`` - holds each geometry as a serialised
+blob, which has to be decoded on the way in. This is what
+:meth:`GeoDataFrame.to_parquet() <geopandas.GeoDataFrame.to_parquet>` writes
+unless told otherwise, so it is what a GeoParquet file usually contains.
 
 Geometries of more than one type
 ---------------------------------
@@ -85,7 +85,7 @@ one batch of pieces at a time - whatever the file's size::
     import pyarrow
     import pyarrow.parquet
     from snail.core.intersections import split_linestrings
-    from snail.intersection import GridDefinition
+    from snail.grid import GridDefinition
 
     grid = GridDefinition.from_raster("hazard.tif")
 
@@ -98,11 +98,11 @@ one batch of pieces at a time - whatever the file's size::
         geometry_batches, nrows=grid.height, ncols=grid.width, transform=grid.transform
     )
 
-    reader = pyarrow.RecordBatchReader._import_from_c_capsule(stream.__arrow_c_stream__())
-    for batch in reader:
-        # batch has a "geometry" column of the pieces (GeoArrow-encoded)
-        # and a "parent" column: the index, in the source, of the
-        # geometry each piece was split from
+    for batch in pyarrow.RecordBatchReader.from_stream(stream):
+        # batch has a "geometry" column of the pieces (GeoArrow-encoded),
+        # "parent": the index, in the source, of each piece's geometry,
+        # "split_id": numbering each geometry's pieces from zero, and
+        # "cell_i" and "cell_j": the piece's column and row in the grid
         ...
 
 Swap ``split_linestrings`` for
@@ -113,5 +113,8 @@ geometries are not all one type; the ``"geometry"`` column of each batch is then
 To get the pieces as shapely geometries instead, convert a batch with
 :meth:`geopandas.GeoDataFrame.from_arrow`.
 
-Or, to read the whole stream into memory, use
+Or, to read the whole stream into memory as shapely geometries, use
 :func:`snail.intersection.read_split_stream`.
+
+To pass a GeoDataFrame's geometries in, use
+:func:`snail.intersection.to_geoarrow`.

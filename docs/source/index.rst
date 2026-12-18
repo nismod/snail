@@ -62,105 +62,57 @@ If all worked okay, you should be able to run python and import snail::
         snail - snail - the spatial networks impact assessment library
 
 
-Using snail as a Python library
--------------------------------
+Using snail
+-----------
 
-The high-level :func:`snail.overlay_raster` and :func:`snail.overlay_rasters`
-functions split vector features (points, lines or polygons) along the cells
-of a raster grid and attribute the raster cell values to each split feature::
+:func:`snail.overlay <snail.operations.overlay>` splits vector features (points, lines or polygons) along
+the cells of raster grids, and attributes each piece the raster values of its
+cell::
 
     >>> import geopandas
     >>> import snail
 
-    >>> features = geopandas.read_file("lines.geojson")
-    >>> splits = snail.overlay_raster(features, "gridded_data.tif")
-    >>> splits.to_file("split_lines_with_raster_values.gpkg")
+    >>> features = geopandas.read_file("roads.gpkg")
+    >>> pieces = snail.overlay(
+    ...     features, {"rp100": "flood_rp100.tif", "rp1000": "flood_rp1000.tif"}
+    ... )
 
-The result contains one row per split feature (each feature is split wherever
-it crosses a raster cell boundary), with the input feature attributes, cell
-indices in columns ``index_i`` and ``index_j``, and one column of raster
-values per band. If the features and raster are in different coordinate
-reference systems, the features are implicitly reprojected to the raster CRS
-for splitting and value lookup, then returned in their original CRS.
+Each piece keeps its feature's columns and index label, and gains a
+``split_id`` numbering its feature's pieces, its cell in ``cell_i_0`` and
+``cell_j_0``, and a column of values per raster. :func:`snail.split <snail.operations.split>` splits
+features along a :class:`~snail.grid.GridDefinition` without reading any
+values.
 
-:func:`snail.overlay_rasters` intersects all features with all rasters in one
-call, splitting on each distinct grid and attributing one column per raster
-band. Lower-level building blocks (grid definitions, splitting, cell
-indexing, value lookup) are available in :mod:`snail.intersection`, and
-helpers for reading and writing files in :mod:`snail.io`.
+Rasters can be paths or URLs, rasterio datasets, or xarray DataArrays and
+Datasets with any number of dimensions. Given a vector file or an Arrow stream,
+both functions return a lazy :class:`pyarrow.RecordBatchReader`, to overlay
+layers larger than memory. The :doc:`overlay` explains how, and how to make
+large overlays fast. The ``snail`` command does the same from the
+:doc:`command line <cli>`.
 
-
-Using the `snail` command
--------------------------
-
-Once installed, you can use `snail` directly from the command line.
-
-Split features on a grid defined by its transform, width and height::
-
-    snail split \
-        --features input.shp \
-        --transform 1 0 -180 0 -1 90 \
-        --width 360 \
-        --height 180 \
-        --output split.gpkg
-
-
-Split features on a grid defined by a GeoTIFF, optionally adding the values from each raster band to each split feature as a new attribute::
-
-    snail split \
-        --features lines.geojson \
-        --raster gridded_data.tif \
-        --attribute \
-        --lazy-rasters \
-        --output split_lines_with_raster_values.geojson
-
-Add ``--lazy-rasters`` to keep raster bands on disk and fetch values lazily via
-``xarray``/``dask``.
-
-
-Split multiple vector feature files along the grids defined by multiple raster files, attributing all raster values::
-
-    snail process -fs features.csv -rs rasters.csv
-
-Where at a minimum, each CSV has a column `path` with the path to each file.
-
-`snail process` calculates all features intersected with all rasters: each
-row of the features CSV is split against every distinct raster grid and
-produces one output file, with one column of attributed values per raster
-file/band. See the project README for the full set of optional CSV columns
-(``layer``, ``output_path``, ``bands``, ``key``).
-
-
-.. toctree::
-    :maxdepth: 2
-    :caption: Contents:
 
 Contents
 --------
 
 .. toctree::
-    :maxdepth: 1
-
-    setup
-
-.. toctree::
     :maxdepth: 2
 
+    setup
+    overlay
+    cli
     Tutorials <tutorials>
-
-.. toctree::
-    :maxdepth: 1
-
-    Splitting large datasets <splitting-arrow>
+    Splitting <splitting>
 
 .. toctree::
     :maxdepth: 3
 
-    Reference <api/modules>
+    Reference <api/index>
 
 .. toctree::
     :maxdepth: 1
 
+    development
+    changelog
     License <license>
 
 

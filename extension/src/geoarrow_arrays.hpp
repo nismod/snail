@@ -131,8 +131,7 @@ public:
   operations::CoordSpan vertices(int64_t i);
 
   /// The rings of polygon i, exterior first
-  void rings(int64_t i, std::vector<operations::CoordSpan> &out,
-             std::vector<linestr> &scratch);
+  void rings(int64_t i, std::vector<operations::CoordSpan> &out, std::vector<linestr> &scratch);
 
 private:
   int64_t offsetAt(int level, int64_t i) const;
@@ -147,7 +146,11 @@ private:
 class WkbWriter;
 
 /// One batch of split pieces: the geometries, and for each piece the index
-/// of the geometry it was split from.
+/// of the geometry it was split from, its number among that geometry's
+/// pieces, and the grid cell it lies in.
+///
+/// Every piece of a geometry goes into the same batch, so a piece's number
+/// needs nothing carried over from the batches before.
 struct BatchData {
   BatchData();
   BatchData(BatchData &&) noexcept;
@@ -168,8 +171,19 @@ struct BatchData {
   std::unique_ptr<WkbWriter> wkb;
   /// the geometry each piece came from, indexed across the whole stream
   std::vector<int64_t> parents;
+  /// each piece's number among its geometry's pieces, from zero
+  std::vector<int64_t> split_ids;
+  /// the column and row of the grid cell each piece lies in, or -1 for both
+  /// where that cell is outside the grid
+  std::vector<int64_t> cell_i;
+  std::vector<int64_t> cell_j;
 
   int64_t size() const { return static_cast<int64_t>(parents.size()); }
+
+  /// Record the pieces one geometry has just split into: `cells` from
+  /// position `from` on are its pieces' cells, as the kernels record them
+  void recordPieces(int64_t parent, const std::vector<operations::Cell> &cells, std::size_t from,
+                    const grid::Grid &grid);
 
   /// How many coordinates the pieces hold; zero for a mixed batch, whose
   /// coordinates are inside the blobs
@@ -177,7 +191,7 @@ struct BatchData {
 };
 
 /// Build the schema of the split stream: record batches of a geometry
-/// column and the index of the geometry each piece came from
+/// column beside the parent, split_id, cell_i and cell_j of each piece
 void exportSchema(GeometryType type, const ArrowSchema *source, ArrowSchema *out);
 
 /// Build a record batch over a batch of split pieces, giving Arrow the
@@ -185,20 +199,28 @@ void exportSchema(GeometryType type, const ArrowSchema *source, ArrowSchema *out
 void exportArray(BatchData data, ArrowArray *out);
 
 /// Split one batch of geometries held in Arrow buffers, of the one type
-void splitNativeBatch(NativeReader &reader, int64_t count, GeometryType type,
-                      const grid::Grid &grid, bool bounded,
-                      int64_t parent_base, BatchData &out);
+void splitNativeBatch(NativeReader &reader, int64_t first, int64_t count, GeometryType type,
+                      const grid::Grid &grid, bool bounded, int64_t parent_base, BatchData &out);
 
 /// Split one batch of WKB geometries, refusing any that is not `type`
-void splitWkbBatch(WkbReader &reader, int64_t count, GeometryType type,
-                   const grid::Grid &grid, bool bounded, int64_t parent_base,
-                   BatchData &out);
+void splitWkbBatch(WkbReader &reader, int64_t first, int64_t count, GeometryType type, const grid::Grid &grid,
+                   bool bounded, int64_t parent_base, BatchData &out);
+
+inline void splitWkbBatch(WkbReader &reader, int64_t count, GeometryType type, const grid::Grid &grid,
+                          bool bounded, int64_t parent_base, BatchData &out) {
+  splitWkbBatch(reader, 0, count, type, grid, bounded, parent_base, out);
+}
 
 /// Split one batch of geometries of any type, writing the pieces as WKB.
 /// Sets up `out`'s writer, so a caller need never name it - which is what
 /// keeps WkbWriter out of this header.
-void splitMixedBatch(WkbReader &reader, int64_t count, const grid::Grid &grid,
-                     bool bounded, int64_t parent_base, BatchData &out);
+void splitMixedBatch(WkbReader &reader, int64_t first, int64_t count, const grid::Grid &grid, bool bounded,
+                     int64_t parent_base, BatchData &out);
+
+inline void splitMixedBatch(WkbReader &reader, int64_t count, const grid::Grid &grid, bool bounded,
+                            int64_t parent_base, BatchData &out) {
+  splitMixedBatch(reader, 0, count, grid, bounded, parent_base, out);
+}
 
 } // namespace geoarrow
 } // namespace snail

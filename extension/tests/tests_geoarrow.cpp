@@ -213,6 +213,53 @@ TEST_CASE("A mixed split takes each geometry on its own terms", "[geoarrow]") {
   REQUIRE(pieces[5].size() == 9);
 }
 
+TEST_CASE("A split numbers each geometry's pieces and records their cells", "[geoarrow]") {
+  Wkb point;
+  point.point(2.5, 1.5);
+  Wkb line;
+  line.lineString({{0.5, 0.5}, {3.5, 0.5}});
+  Wkb outside;
+  outside.point(5.5, 0.5);
+  Wkb empty;
+  empty.emptyCollection();
+  WkbColumn column({point, line, outside, empty});
+
+  BatchData out;
+  out.type = GeometryType::mixed;
+  splitMixedBatch(column.get(), column.size(), unitGrid(), false, 10, out);
+
+  // cells outside the grid, and an empty geometry's, are -1
+  REQUIRE(out.parents == std::vector<int64_t>{10, 11, 11, 11, 11, 12, 13});
+  REQUIRE(out.split_ids == std::vector<int64_t>{0, 0, 1, 2, 3, 0, 0});
+  REQUIRE(out.cell_i == std::vector<int64_t>{2, 0, 1, 2, 3, -1, -1});
+  REQUIRE(out.cell_j == std::vector<int64_t>{1, 0, 0, 0, 0, -1, -1});
+
+  // and the exported batch carries them as columns
+  nanoarrow::UniqueArray array;
+  exportArray(std::move(out), array.get());
+  REQUIRE(array->n_children == 5);
+  const auto *split_ids = static_cast<const int64_t *>(array->children[2]->buffers[1]);
+  const auto *cell_i = static_cast<const int64_t *>(array->children[3]->buffers[1]);
+  REQUIRE(array->children[2]->length == 7);
+  REQUIRE(split_ids[4] == 3);
+  REQUIRE(cell_i[4] == 3);
+}
+
+TEST_CASE("A typed split records cells beyond the grid as -1", "[geoarrow]") {
+  Wkb line;
+  line.lineString({{-1.5, 0.5}, {1.5, 0.5}});
+  WkbColumn column({line});
+
+  BatchData out;
+  out.type = GeometryType::linestring;
+  splitWkbBatch(column.get(), column.size(), GeometryType::linestring, unitGrid(2), false, 0, out);
+
+  // crossing x = -1, 0 and 1: two pieces outside the grid, two inside
+  REQUIRE(out.split_ids == std::vector<int64_t>{0, 1, 2, 3});
+  REQUIRE(out.cell_i == std::vector<int64_t>{-1, -1, 0, 1});
+  REQUIRE(out.cell_j == std::vector<int64_t>{-1, -1, 0, 0});
+}
+
 TEST_CASE("A mixed split explodes multi-part geometries", "[geoarrow]") {
   Wkb multi;
   multi.header(5); // MultiLineString
@@ -291,18 +338,20 @@ TEST_CASE("The exported schema declares its encoding and no nulls",
     exportSchema(expected.type, nullptr, schema.get());
 
     REQUIRE(std::string(schema->format) == "+s");
-    REQUIRE(schema->n_children == 2);
+    REQUIRE(schema->n_children == 5);
     const ArrowSchema *geometry = schema->children[0];
     REQUIRE(std::string(geometry->name) == "geometry");
     REQUIRE(std::string(geometry->format) == expected.format);
-    REQUIRE(snail::geoarrow::metadataValue(geometry->metadata,
-                                           "ARROW:extension:name") ==
-            expected.name);
-    REQUIRE(std::string(schema->children[1]->name) == "parent");
-    REQUIRE(std::string(schema->children[1]->format) == "l");
+    REQUIRE(snail::geoarrow::metadataValue(geometry->metadata, "ARROW:extension:name") == expected.name);
     // a split never produces a null, at any level
     REQUIRE((geometry->flags & ARROW_FLAG_NULLABLE) == 0);
-    REQUIRE((schema->children[1]->flags & ARROW_FLAG_NULLABLE) == 0);
+    const char *integers[] = {"parent", "split_id", "cell_i", "cell_j"};
+    for (int c = 0; c < 4; c++) {
+      const ArrowSchema *column = schema->children[1 + c];
+      REQUIRE(std::string(column->name) == integers[c]);
+      REQUIRE(std::string(column->format) == "l");
+      REQUIRE((column->flags & ARROW_FLAG_NULLABLE) == 0);
+    }
   }
 }
 

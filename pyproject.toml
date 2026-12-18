@@ -1,6 +1,6 @@
 [project]
 name = "nismod-snail"
-version = "0.5.4"
+dynamic = ["version"]
 license = { file = "LICENSE" }
 description = "The spatial networks impact assessment library"
 readme = "README.md"
@@ -46,14 +46,15 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "affine",
-    "psutil",
-    # Pinned so "ruff check" uses consistent set of rules
-    "ruff>=0.17,<0.18",
+    "cftime",
+    "gcsfs",
     "hilbertcurve",
     "nbstripout",
+    "psutil",
     "pytest-cov",
     "pytest-xdist",
     "pytest",
+    "ruff>=0.17,<0.18", # Pinned so "ruff check" uses consistent set of rules
 ]
 docs = ["sphinx", "nbsphinx", "sphinx_gallery", "numpydoc"]
 tutorials = [
@@ -75,12 +76,17 @@ Repository = "https://github.com/nismod/snail.git"
 snail = "snail.cli:snail"
 
 [build-system]
-requires = ["scikit-build-core>=0.3.3", "pybind11"]
+requires = ["scikit-build-core>=0.3.3", "pybind11", "setuptools-scm>=8"]
 build-backend = "scikit_build_core.build"
 
 [tool.scikit-build]
+metadata.version.provider = "scikit_build_core.metadata.setuptools_scm"
 wheel.expand-macos-universal-tags = true
 wheel.packages = ["src/snail"]
+
+[tool.setuptools_scm]
+tag_regex = "^v(?P<version>.*)$"
+fallback_version = "0.0.0.dev0"
 
 [tool.scikit-build.sdist]
 include = [
@@ -95,6 +101,9 @@ filterwarnings = [
     # These dependencies still use Affine's deprecated multiplication syntax.
     # The warnings are emitted inside the dependencies, not by snail code.
     "ignore::PendingDeprecationWarning",
+    # snail must not call its own deprecated functions; tests of them expect
+    # the warning with pytest.warns
+    "error::FutureWarning",
 ]
 
 [tool.ruff]

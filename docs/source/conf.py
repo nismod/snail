@@ -40,6 +40,7 @@ extensions = [
     "sphinx.ext.autodoc",
     "sphinx.ext.autosummary",
     "sphinx.ext.coverage",
+    "sphinx.ext.intersphinx",
     "sphinx.ext.viewcode",
     "sphinx_gallery.load_style",
 ]
@@ -48,6 +49,19 @@ exclude_patterns = []
 
 # The suffix(es) of source filenames.
 source_suffix = [".rst"]
+
+# Link to the documentation of libraries snail works with
+intersphinx_mapping = {
+    "python": ("https://docs.python.org/3", None),
+    "numpy": ("https://numpy.org/doc/stable/", None),
+    "pandas": ("https://pandas.pydata.org/docs/", None),
+    "geopandas": ("https://geopandas.org/en/stable/", None),
+    "shapely": ("https://shapely.readthedocs.io/en/stable/", None),
+    "pyarrow": ("https://arrow.apache.org/docs/", None),
+    "xarray": ("https://docs.xarray.dev/en/stable/", None),
+    "rasterio": ("https://rasterio.readthedocs.io/en/stable/", None),
+    "pytest": ("https://docs.pytest.org/en/stable/", None),
+}
 
 # Don't rerun notebooks
 nbsphinx_execute = "never"

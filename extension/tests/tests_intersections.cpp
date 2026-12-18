@@ -1,4 +1,5 @@
 #include <catch.hpp>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <ostream>
@@ -448,6 +449,33 @@ TEST_CASE("LineString crossing whole grid splits when bounded, any direction",
       REQUIRE(std::abs(splits[i][j].y - expected[i][j].y) < TOL);
     }
   }
+}
+
+TEST_CASE("LineString splits when bounded on a north-up grid", "[decomposition]") {
+  // Regression test: most rasters are north-up, with a negative row
+  // height. The grid's extent must still be found, so that a line running
+  // into it is split within it and left whole outside it.
+  // 4 x 4 cells of 1 unit, rows running south from y = 4.
+  snail::grid::Grid north_up(4, 4, snail::transform::Affine(1, 0, 0, 0, -1, 4));
+  snail::geometry::LineString line({{-3.5, 0.5}, {1.5, 0.5}});
+
+  auto splits = split_line(line, north_up, true);
+
+  std::vector<linestr> expected = {
+      {{-3.5, 0.5}, {0.0, 0.5}},
+      {{0.0, 0.5}, {1.0, 0.5}},
+      {{1.0, 0.5}, {1.5, 0.5}},
+  };
+  REQUIRE(splits.size() == expected.size());
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    REQUIRE(splits[i].size() == expected[i].size());
+    for (std::size_t j = 0; j < expected[i].size(); ++j) {
+      REQUIRE(std::abs(splits[i][j].x - expected[i][j].x) < TOL);
+      REQUIRE(std::abs(splits[i][j].y - expected[i][j].y) < TOL);
+    }
+  }
+  REQUIRE(snail::operations::pointInBounds({0.5, 3.5}, north_up));
+  REQUIRE_FALSE(snail::operations::pointInBounds({0.5, 4.5}, north_up));
 }
 
 TEST_CASE("Segment collinear with grid edge splits within bounds when bounded",
@@ -949,4 +977,138 @@ TEST_CASE("Linestring splitting appends to a shared accumulator",
   for (std::size_t p = 1; p < together.offsets.size(); p++) {
     REQUIRE(together.offsets[p] >= together.offsets[p - 1]);
   }
+}
+
+namespace {
+
+using snail::operations::Cell;
+
+/// The cell a piece's vertex average lies in, found through the grid
+/// transform. The pieces below are convex, so the average of their vertices
+/// is inside them and names their cell without relying on the splitter.
+Cell cellOfVertexAverage(const snail::geometry::Coord *points, std::size_t count,
+                         const snail::grid::Grid &grid) {
+  double x = 0, y = 0;
+  for (std::size_t k = 0; k < count; k++) {
+    x += points[k].x;
+    y += points[k].y;
+  }
+  auto g = grid.world_to_grid * snail::geometry::Coord(x / count, y / count);
+  return Cell{static_cast<int64_t>(std::floor(g.x)), static_cast<int64_t>(std::floor(g.y))};
+}
+
+std::vector<Cell> cellsAlongRow(std::vector<int64_t> columns, int64_t row) {
+  std::vector<Cell> cells;
+  for (int64_t column : columns) {
+    cells.push_back(Cell{column, row});
+  }
+  return cells;
+}
+
+} // namespace
+
+TEST_CASE("Line pieces are recorded in the cell they lie in", "[cells]") {
+  snail::grid::Grid grid(2, 2, snail::transform::Affine());
+  linestr line = {{0.5, 0.5}, {3.5, 0.5}};
+
+  auto pieces = snail::operations::splitLineStringGrid(line, grid);
+
+  // cut beyond the grid's edge too, in cells outside it
+  REQUIRE(pieces.cells == cellsAlongRow({0, 1, 2, 3}, 0));
+  REQUIRE(!snail::operations::inGrid(pieces.cells[2], grid));
+}
+
+TEST_CASE("A bounded line's stretch outside the grid is one piece outside it", "[cells]") {
+  snail::grid::Grid grid(2, 2, snail::transform::Affine());
+  linestr line = {{-2.5, 0.5}, {3.5, 0.5}};
+
+  auto pieces = snail::operations::splitLineStringGrid(line, grid, true);
+
+  REQUIRE(pieces.size() == 4);
+  REQUIRE(!snail::operations::inGrid(pieces.cells[0], grid));
+  REQUIRE(pieces.cells[1] == Cell{0, 0});
+  REQUIRE(pieces.cells[2] == Cell{1, 0});
+  REQUIRE(!snail::operations::inGrid(pieces.cells[3], grid));
+}
+
+TEST_CASE("Bounded lines with distant endpoints only traverse the grid extent", "[cells]") {
+  snail::grid::Grid grid(2, 2, snail::transform::Affine());
+  constexpr double distance = 1000000000.0;
+  const double y = GENERATE(0.5, 2.5);
+  const double direction = GENERATE(1.0, -1.0);
+  const linestr line = {{-direction * distance, y}, {direction * distance, y}};
+
+  const auto pieces = snail::operations::splitLineStringGrid(line, grid, true);
+
+  if (y > 2.0) {
+    REQUIRE(pieces.size() == 1);
+    REQUIRE(pieces.coordinates == line);
+  } else {
+    REQUIRE(pieces.size() == 4);
+    REQUIRE(pieces.cells[1] == Cell{direction > 0 ? 0 : 1, 0});
+    REQUIRE(pieces.cells[2] == Cell{direction > 0 ? 1 : 0, 0});
+    REQUIRE(pieces.coordinates.front() == line.front());
+    REQUIRE(pieces.coordinates.back() == line.back());
+  }
+}
+
+TEST_CASE("A line along a grid line is in the cell above it", "[cells]") {
+  snail::grid::Grid grid(2, 2, snail::transform::Affine());
+  linestr line = {{0.5, 1.0}, {1.5, 1.0}};
+
+  auto pieces = snail::operations::splitLineStringGrid(line, grid);
+
+  REQUIRE(pieces.cells == cellsAlongRow({0, 1}, 1));
+}
+
+TEST_CASE("Polygon pieces are recorded in the cell they lie in", "[cells]") {
+  // north up, as most rasters are: the row index runs southwards, so the
+  // grid mirrors the world and the splitter reverses the rings it emits
+  const auto transform =
+      GENERATE(snail::transform::Affine(), snail::transform::Affine(0.5, 0.0, 100.0, 0.0, -0.5, 50.0));
+  snail::grid::Grid grid(10, 10, transform);
+  std::vector<linestr> exterior(1);
+  for (auto [u, v] :
+       std::vector<std::pair<double, double>>{{0.3, 0.3}, {7.7, 0.3}, {7.7, 5.2}, {0.3, 5.2}, {0.3, 0.3}}) {
+    exterior[0].push_back(grid.grid_to_world * snail::geometry::Coord(u, v));
+  }
+
+  auto pieces = snail::operations::splitPolygonGridPieces(exterior, grid);
+
+  // eight columns by six rows of cells, each covered by a single piece
+  REQUIRE(pieces.size() == 48);
+  REQUIRE(pieces.cells.size() == pieces.size());
+  for (std::size_t p = 0; p < pieces.size(); p++) {
+    // the exterior ring, without its closing point
+    const auto first = pieces.ring_offsets[pieces.polygon_offsets[p]];
+    const auto last = pieces.ring_offsets[pieces.polygon_offsets[p] + 1];
+    REQUIRE(pieces.cells[p] ==
+            cellOfVertexAverage(pieces.coordinates.data() + first, last - first - 1, grid));
+  }
+}
+
+TEST_CASE("Polygon pieces beyond the grid are recorded outside it", "[cells]") {
+  snail::grid::Grid grid(2, 2, snail::transform::Affine());
+  std::vector<linestr> rings = {{{-1.5, 0.5}, {3.5, 0.5}, {3.5, 1.5}, {-1.5, 1.5}, {-1.5, 0.5}}};
+
+  auto pieces = snail::operations::splitPolygonGridPieces(rings, grid);
+
+  std::size_t inside = 0;
+  for (const Cell &cell : pieces.cells) {
+    inside += snail::operations::inGrid(cell, grid) ? 1 : 0;
+  }
+  REQUIRE(pieces.size() == 12);
+  REQUIRE(inside == 4);
+}
+
+TEST_CASE("A point is in the cell it lies in", "[cells]") {
+  snail::grid::Grid grid(4, 4, snail::transform::Affine(0.5, 0, 10, 0, -0.5, 2));
+
+  using snail::operations::pointCell;
+  REQUIRE(pointCell({10.6, 1.4}, grid) == Cell{1, 1});
+  // on a grid line, the cell of increasing column and row
+  REQUIRE(pointCell({11.0, 1.0}, grid) == Cell{2, 2});
+  // outside the grid, by its position on the lattice
+  REQUIRE(pointCell({9.9, 1.9}, grid) == Cell{-1, 0});
+  REQUIRE(pointCell({std::nan(""), 1.0}, grid) == Cell{-1, -1});
 }

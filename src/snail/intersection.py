@@ -1,23 +1,25 @@
-import logging
-import math
-import os
-from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Union
+"""Split GeoDataFrames along a grid, and aggregate values to grid cells
 
-import dask.array
+The GeoDataFrame splitters here are deprecated: use :func:`snail.split
+<snail.operations.split>`.
+
+:func:`to_geoarrow` and :func:`read_split_stream` feed and read the C++
+splitters in :mod:`snail.core.intersections`.
+
+:class:`snail.grid.GridDefinition` is importable here, but deprecated: use
+the :mod:`snail.grid` path.
+"""
+
+import logging
+
 import geopandas
 import numpy
 import pandas
 import pyarrow
-import rasterio
+import shapely
 import xarray
-from shapely import box
-from shapely.ops import linemerge
 
-from snail.core.intersections import (  # type: ignore
-    get_cell_indices,
-)
+from snail._deprecation import deprecated
 from snail.core.intersections import (
     split_geometries as split_geometries_core,
 )
@@ -28,17 +30,20 @@ from snail.core.intersections import (
     split_polygons as split_polygons_core,
 )
 
-# optional progress bars
-if "SNAIL_PROGRESS" in os.environ and os.environ["SNAIL_PROGRESS"] in (
-    "1",
-    "TRUE",
-):
-    try:
-        from tqdm import tqdm
-    except ImportError:
-        from snail.tqdm_standin import tqdm_standin as tqdm
-else:
-    from snail.tqdm_standin import tqdm_standin as tqdm
+# re-exported, as GridDefinition was defined here until 0.7
+from snail.grid import GridDefinition as _GridDefinition
+
+
+def __getattr__(name):
+    """Keep the old import working while directing users to ``snail.grid``."""
+    if name == "GridDefinition":
+        deprecated("snail.intersection.GridDefinition", "snail.grid.GridDefinition")
+        return _GridDefinition
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+# Module-level logger
+logger = logging.getLogger(__name__)
 
 
 #: Batch size for splitting an in-memory geometry column.
@@ -69,7 +74,7 @@ def to_geoarrow(
     feature on either side of the interface. Batches are zero-copy slices
     of the one Arrow array, and the geometry type travels with them.
 
-    This is what :func:`split_linestrings` and :func:`split_polygons_experimental`
+    This is what :func:`split_linestrings` and :func:`split_polygons`
     use to feed a geometry column to :func:`snail.core.intersections.split_linestrings`
     or :func:`snail.core.intersections.split_polygons`; call it directly
     only if you are working with those lower-level, Arrow-native functions
@@ -130,10 +135,10 @@ def read_split_stream(stream) -> tuple[numpy.ndarray, numpy.ndarray]:
     drains the stream fully and concatenates every batch: use it when you
     want the pieces as shapely geometries and are content to hold them all
     at once, which is what :func:`split_linestrings` and
-    :func:`split_polygons_experimental` do. To keep the streaming memory
+    :func:`split_polygons` do. To keep the streaming memory
     benefit - splitting a source larger than memory, for example - iterate
     the stream yourself instead, e.g. with
-        ``pyarrow.RecordBatchReader.from_stream(stream)``,
+    ``pyarrow.RecordBatchReader.from_stream(stream)``,
     and consume each record batch as it arrives.
 
     Parameters
@@ -153,35 +158,61 @@ def read_split_stream(stream) -> tuple[numpy.ndarray, numpy.ndarray]:
     parent: numpy.ndarray
         For each piece, the index of the geometry it was split from.
     """
+    geometry, parent, *_ = _read_split_stream(stream)
+    return geometry, parent
+
+
+def _read_split_stream(stream):
+    """As :func:`read_split_stream`, also returning each piece's split_id"""
     reader = pyarrow.RecordBatchReader.from_stream(stream)
     geometry = []
     parent = []
-    for batch in tqdm(reader):
+    split_id = []
+    cell_i = []
+    cell_j = []
+    for batch in reader:
         # read the batch as a frame rather than picking the geometry column
         # out first: the GeoArrow extension name is on the schema field, and
         # a column taken off a batch no longer carries it
         geometry.append(geopandas.GeoDataFrame.from_arrow(batch).geometry.to_numpy())
         parent.append(batch.column("parent").to_numpy())
+        split_id.append(batch.column("split_id").to_numpy())
+        cell_i.append(batch.column("cell_i").to_numpy())
+        cell_j.append(batch.column("cell_j").to_numpy())
     if not geometry:
-        return numpy.empty(0, dtype=object), numpy.empty(0, dtype=numpy.int64)
-    return numpy.concatenate(geometry), numpy.concatenate(parent)
+        return _no_pieces()
+    return (
+        numpy.concatenate(geometry),
+        numpy.concatenate(parent),
+        numpy.concatenate(split_id),
+        numpy.concatenate(cell_i),
+        numpy.concatenate(cell_j),
+    )
 
 
-def _splits_frame(features, geometry, parent, grid):
+def _no_pieces():
+    return (
+        numpy.empty(0, dtype=object),
+        numpy.empty(0, dtype=numpy.int64),
+        numpy.empty(0, dtype=numpy.int64),
+        numpy.empty(0, dtype=numpy.int64),
+        numpy.empty(0, dtype=numpy.int64),
+    )
+
+
+def _splits_frame(features, geometry, parent, split_id, cell_i, cell_j, grid):
     """Assemble split pieces back into a frame beside their parent features
 
     Each piece carries the attributes of the feature it came from, and a
-    "split" column numbering that feature's pieces from zero.
+    "split_id" column numbering that feature's pieces from zero.
     """
     # repeat each parent feature's attributes for each of its pieces
     splits_df = geopandas.GeoDataFrame(features.iloc[parent]).set_crs(
         grid.crs, allow_override=True
     )
-    # number each parent's pieces from zero
-    piece_counts = numpy.bincount(parent, minlength=len(features))
-    splits_df["split"] = numpy.arange(len(parent)) - numpy.repeat(
-        numpy.cumsum(piece_counts) - piece_counts, piece_counts
-    )
+    splits_df["split_id"] = split_id
+    splits_df["cell_i"] = cell_i
+    splits_df["cell_j"] = cell_j
     splits_df.geometry = geometry
     return splits_df
 
@@ -189,12 +220,12 @@ def _splits_frame(features, geometry, parent, grid):
 def _split(split_core, geometries, grid, encoding="geoarrow", **split_kwargs):
     """Split a geometry column, streaming batches through the extension"""
     if len(geometries) == 0:
-        return numpy.empty(0, dtype=object), numpy.empty(0, dtype=numpy.int64)
+        return _no_pieces()
     # The extension counts rows and columns: nrows spans the grid in y and
     # ncols in x, so they are the grid's height and width respectively.
     # Passed by name - transposing them silently moves the grid bounds,
     # which only shows up on a grid that is not square.
-    return read_split_stream(
+    return _read_split_stream(
         split_core(
             to_geoarrow(geometries, encoding=encoding),
             nrows=grid.height,
@@ -205,214 +236,9 @@ def _split(split_core, geometries, grid, encoding="geoarrow", **split_kwargs):
     )
 
 
-# Module-level logger
-logger = logging.getLogger(__name__)
-
-
-def _is_dask_array(value):
-    return isinstance(value, dask.array.Array)
-
-
-def _is_xarray_dataarray(value):
-    return isinstance(value, xarray.DataArray)
-
-
-@dataclass(frozen=True)
-class GridDefinition:
-    """Store a raster transform and CRS
-
-    A note on `transform` - these six numbers define the transform from `i,j`
-    cell index (column/row) coordinates in the rectangular grid to `x,y`
-    geographic coordinates, in the coordinate reference system of the input and
-    output files. They effectively form the first two rows of a 3x3 matrix:
-
-
-    .. code-block:: text
-
-        | x |   | a  b  c | | i |
-        | y | = | d  e  f | | j |
-        | 1 |   | 0  0  1 | | 1 |
-
-
-    In cases without shear or rotation, `a` and `e` define scaling or grid cell
-    size, while `c` and `f` define the offset or grid upper-left corner:
-
-    .. code-block:: text
-
-        | x_scale 0       x_offset |
-        | 0       y_scale y_offset |
-        | 0       0       1        |
-
-    """
-
-    crs: str
-    width: int
-    height: int
-    transform: tuple[float]
-
-    @classmethod
-    def from_raster(cls, fname):
-        """GridDefinition for a raster file (readable by rasterio)"""
-        with rasterio.open(fname) as dataset:
-            driver = dataset.driver
-
-        if driver in ("netCDF", "Zarr"):
-            if driver == "netCDF":
-                engine = "netcdf4"
-            elif driver == "Zarr":
-                engine = "zarr"
-            else:
-                raise OSError("Unrecognised driver, expected netCDF or Zarr")
-
-            with xarray.open_dataset(
-                fname, chunks="auto", decode_coords="all", engine=engine
-            ) as dataset:
-                grid = GridDefinition.from_xarray(dataset)
-        else:
-            with rasterio.open(fname) as dataset:
-                grid = GridDefinition.from_rasterio(dataset)
-
-        return grid
-
-    @classmethod
-    def from_rasterio(cls, dataset):
-        """GridDefinition for a rasterio dataset"""
-        crs = dataset.crs
-        width = dataset.width
-        height = dataset.height
-        # trim transform to 6 - we expect the first two rows of 3x3 matrix
-        transform = tuple(dataset.transform)[:6]
-        return GridDefinition(crs, width, height, transform)
-
-    @classmethod
-    def from_xarray(cls, data_array: xarray.Dataset | xarray.DataArray):
-        """GridDefinition for an xarray DataArray or Dataset with spatial metadata.
-
-        Requires the DataArray to have a rioxarray accessor with CRS and
-        transform information derived from explicit coordinates.
-        """
-        crs = data_array.rio.crs
-
-        if crs is None:
-            raise ValueError(
-                "data_array.rio.crs is None; assign a CRS using DataArray.rio.write_crs"
-            )
-
-        transform = tuple(data_array.rio.transform())[:6]
-        width = int(data_array.rio.width)
-        height = int(data_array.rio.height)
-
-        return GridDefinition(crs=crs, width=width, height=height, transform=transform)
-
-    @classmethod
-    def from_extent(
-        cls,
-        xmin: float,
-        ymin: float,
-        xmax: float,
-        ymax: float,
-        cell_width: float,
-        cell_height: float,
-        crs,
-    ):
-        """GridDefinition for a given extent, cell size and CRS"""
-        return GridDefinition(
-            crs=crs,
-            width=math.ceil((xmax - xmin) / cell_width),
-            height=math.ceil((ymax - ymin) / cell_height),
-            transform=(cell_width, 0.0, xmin, 0.0, cell_height, ymin),
-        )
-
-
-def split_features_for_rasters(
-    features: geopandas.GeoDataFrame,
-    grids: list[GridDefinition],
-    split_func: Callable,
-):
-    """Split features on a list of grids, attaching cell indices
-
-    Features are implicitly reprojected to each grid CRS for splitting and
-    indexing (columns "i_{n}", "j_{n}" refer to cells of the nth grid), then
-    returned in their original CRS. If either the features or a grid have no
-    CRS defined, they are assumed to share the same CRS and no reprojection
-    happens.
-    """
-    # lookup per transform
-    for i, grid in enumerate(grids):
-        logger.info("Splitting on grid %s %s", i, grid)
-        # transform to grid CRS
-        if features.crs is None or grid.crs is None:
-            if features.crs is None and grid.crs is None:
-                logger.warning(
-                    "CRS undefined for features (%s) and grid (%s): assuming they share a CRS",
-                    features.crs,
-                    grid.crs,
-                )
-                source_crs = None
-                crs_features = features
-            elif features.crs is None:
-                logger.warning(
-                    "CRS undefined for features (%s): assuming they share the grid CRS (%s)",
-                    features.crs,
-                    grid.crs,
-                )
-                source_crs = grid.crs
-                crs_features = features.set_crs(grid.crs)
-            else:  # grid.crs is None
-                logger.warning(
-                    "CRS undefined for grid (%s): assuming grid shares the features CRS (%s)",
-                    grid.crs,
-                    features.crs,
-                )
-                source_crs = features.crs
-                crs_features = features
-                grid.crs = features.crs
-        else:
-            source_crs = features.crs
-            crs_features = features.to_crs(grid.crs)
-        crs_features = split_func(crs_features, grid)
-        # save cell index for fast lookup of raster values
-        crs_features = apply_indices(crs_features, grid, f"i_{i}", f"j_{i}")
-        # transform back
-        if source_crs is not None:
-            features = crs_features.to_crs(source_crs)
-        else:
-            features = crs_features
-    return features
-
-
-def prepare_points(features: geopandas.GeoDataFrame) -> geopandas.GeoDataFrame:
-    """Prepare points for splitting"""
-    return features.explode(ignore_index=True)
-
-
-def prepare_linestrings(
-    features: geopandas.GeoDataFrame,
-) -> geopandas.GeoDataFrame:
-    features.geometry = features.geometry.apply(_try_merge)
-    return features.explode(ignore_index=True)
-
-
-def prepare_polygons(
-    features: geopandas.GeoDataFrame,
-) -> geopandas.GeoDataFrame:
-    return features.explode(ignore_index=True)
-
-
-def split_points(
-    points: geopandas.GeoDataFrame, _: GridDefinition
-) -> geopandas.GeoDataFrame:
-    """Split points along a grid
-
-    This is a no-op, written for equivalence when processing multiple
-    geometry types.
-    """
-    return points
-
-
-def split_linestrings(
+def _split_linestrings(
     linestring_features: geopandas.GeoDataFrame,
-    grid: GridDefinition,
+    grid: _GridDefinition,
     bounded=False,
 ) -> geopandas.GeoDataFrame:
     """Split linestrings along a grid
@@ -420,10 +246,10 @@ def split_linestrings(
     Each piece lies within a single grid cell; together the pieces of a
     feature are that feature, cut up, so the split conserves its length.
 
-    Any MultiLineString geometries are coerced to LineStrings (merged where
-    contiguous, then exploded to one row per part, resetting the index) with
-    a warning. Call :func:`prepare_linestrings` beforehand to opt in to this
-    explicitly and keep control of the row index.
+    A MultiLineString is split part by part, and every piece of it keeps its
+    feature's row. The parts are not merged first, even where they join:
+    merge them beforehand (for example with :func:`shapely.line_merge`) if
+    you want pieces that cross from one part to the next.
 
     Parameters
     ----------
@@ -438,79 +264,44 @@ def split_linestrings(
         rather than cut at every gridline they would otherwise cross.
     """
     if (linestring_features.geometry.geom_type == "MultiLineString").any():
-        logger.warning(
-            "Found MultiLineString geometries, coercing to LineStrings "
-            "(matching prepare_linestrings: merge then explode, index is reset)"
-        )
-        linestring_features = prepare_linestrings(linestring_features.copy())
+        # only the WKB split takes multi-part geometries
+        return _split_geometries(linestring_features, grid, bounded=bounded)
     # split every feature in one call
-    geometry, parent = _split(
+    geometry, parent, split_id, cell_i, cell_j = _split(
         split_linestrings_core,
         linestring_features.geometry,
         grid,
         bounded=bounded,
     )
     logger.info(f"Split {len(linestring_features)} edges into {len(geometry)} pieces")
-    return _splits_frame(linestring_features, geometry, parent, grid)
-
-
-def split_polygons(
-    polygon_features: geopandas.GeoDataFrame, grid: GridDefinition
-) -> geopandas.GeoDataFrame:
-    """Split polygons along a grid"""
-    ##
-    # Fairly slow but solid approach, generate cells as boxes and
-    # use geopandas (shapely/GEOS) intersection
-    ##
-    box_geoms = generate_grid_boxes(grid)
-    splits = polygon_features.overlay(box_geoms, how="intersection")
-    splits = splits[~(splits.geometry.is_empty | splits.geometry.isna())]
-    splits = splits.explode(ignore_index=True)
-    splits = splits[splits.geometry.type == "Polygon"]
-    return splits
-
-
-def generate_grid_boxes(grid: GridDefinition):
-    """Generate all the box polygons for a grid"""
-    a, b, c, d, e, f = grid.transform
-    idx = numpy.arange(grid.width * grid.height)
-    i, j = numpy.unravel_index(idx, (grid.width, grid.height))
-    xmin = i * a + j * b + c
-    ymax = i * d + j * e + f
-    xmax = (i + 1) * a + (j + 1) * b + c
-    ymin = (i + 1) * d + (j + 1) * e + f
-    return geopandas.GeoDataFrame(
-        data={}, geometry=box(xmin, ymin, xmax, ymax), crs=grid.crs
+    return _splits_frame(
+        linestring_features, geometry, parent, split_id, cell_i, cell_j, grid
     )
 
 
-def split_polygons_experimental(
-    polygon_features: geopandas.GeoDataFrame, grid: GridDefinition
+def _split_polygons(
+    polygon_features: geopandas.GeoDataFrame, grid: _GridDefinition
 ) -> geopandas.GeoDataFrame:
-    """Split polygons along a grid
-
-    Experimental implementation of `split_polygons`, possibly faster than the
-    shapely/GEOS overlay approach with some inputs.
-
-    Uses snail::splitPolygon to scan each polygon (which may have holes, and
-    is assumed to be valid) along the grid lines and assemble the polygon
-    pieces that cover each cell.
-    """
+    """Split polygons along a grid using the bounded C++ splitter."""
     # split every feature in one call: crossing into the extension per
     # feature costs far more than the splitting itself
-    geometry, parent = _split(split_polygons_core, polygon_features.geometry, grid)
-    logger.info(f"  Split {len(polygon_features)} areas into {len(geometry)} pieces")
-    return _splits_frame(polygon_features, geometry, parent, grid)
+    geometry, parent, split_id, cell_i, cell_j = _split(
+        split_polygons_core, polygon_features.geometry, grid
+    )
+    logger.info(f"Split {len(polygon_features)} features into {len(geometry)} pieces")
+    return _splits_frame(
+        polygon_features, geometry, parent, split_id, cell_i, cell_j, grid
+    )
 
 
-def split_geometries(
+def _split_geometries(
     features: geopandas.GeoDataFrame,
-    grid: GridDefinition,
+    grid: _GridDefinition,
     bounded=False,
 ) -> geopandas.GeoDataFrame:
     """Split features of any geometry type along a grid
 
-    Unlike :func:`split_linestrings` and :func:`split_polygons_experimental`,
+    Unlike :func:`split_linestrings` and :func:`split_polygons`,
     this does not require every feature to be the same type. Each is handled
     on its own terms: LineStrings and Polygons are split, Points pass through
     unchanged, multi-part geometries are split part by part, and a
@@ -536,10 +327,10 @@ def split_geometries(
     Returns
     -------
     geopandas.GeoDataFrame
-        One row per piece, with a ``"split"`` column numbering each feature's
-        pieces from zero.
+        One row per piece, with a ``"split_id"`` column numbering each
+        feature's pieces from zero.
     """
-    geometry, parent = _split(
+    geometry, parent, split_id, cell_i, cell_j = _split(
         split_geometries_core,
         features.geometry,
         grid,
@@ -547,144 +338,7 @@ def split_geometries(
         bounded=bounded,
     )
     logger.info(f"Split {len(features)} features into {len(geometry)} pieces")
-    return _splits_frame(features, geometry, parent, grid)
-
-
-def _try_merge(geom):
-    if geom.geom_type == "MultiLineString":
-        geom = linemerge(geom)
-    return geom
-
-
-def get_raster_values_for_splits(
-    splits: pandas.DataFrame,
-    data: Union[
-        numpy.ndarray,
-        "xarray.DataArray",
-        "dask.array.Array",
-    ],
-    index_i: str = "index_i",
-    index_j: str = "index_j",
-) -> pandas.Series:
-    """For each split geometry, lookup the relevant raster value.
-
-    Cell indices must have been previously calculated and stored as index_i and
-    index_j.
-
-    N.B. This will pass through no data values from the raster (no filtering).
-
-    Parameters
-    ----------
-    splits: pandas.DataFrame
-        Table of features, each with cell indices
-        to look up raster pixel. Indices must be stored under columns with
-        names referenced by index_i and index_j.
-    data: numpy.ndarray or xarray.DataArray or dask.array.Array
-        2D raster values. DataArray inputs must have two spatial
-        dimensions (band dimensions should be squeezed prior to calling).
-    index_i: str
-        Column name for i-indices
-    index_j: str
-        Column name for j-indices
-
-    Returns
-    -------
-    pd.Series
-        Series of raster values, with same row indexing as df.
-    """
-    indices_i = splits[index_i].to_numpy()
-    indices_j = splits[index_j].to_numpy()
-    valid_mask = (indices_i >= 0) & (indices_j >= 0)
-    valid_positions = numpy.nonzero(valid_mask)[0]
-
-    if len(valid_positions) == 0:
-        return _build_series(splits.index, valid_positions, numpy.array([]))
-
-    if isinstance(data, numpy.ndarray) or _is_dask_array(data):
-        backing_data = data
-    elif _is_xarray_dataarray(data):
-        backing_data = data.data
-    else:
-        raise TypeError(
-            "Unsupported raster data type; expected numpy.ndarray, xarray.DataArray or dask.array.Array."
-        )
-
-    indices_i_valid = indices_i[valid_positions]
-    indices_j_valid = indices_j[valid_positions]
-
-    if isinstance(backing_data, numpy.ndarray):
-        splits_values = backing_data[indices_j_valid, indices_i_valid]
-        return _build_series(splits.index, valid_positions, splits_values)
-
-    elif _is_dask_array(backing_data):
-        splits_values_da = backing_data.vindex[indices_j_valid, indices_i_valid]
-        splits_values = numpy.asarray(splits_values_da.compute())
-        return _build_series(splits.index, valid_positions, splits_values)
-
-    else:
-        raise NotImplementedError("data array backends must be NumPy or Dask arrays.")
-
-
-def _build_series(
-    index: pandas.Index,
-    positions: numpy.ndarray,
-    values: numpy.ndarray,
-) -> pandas.Series:
-    """Create a Series indexed by index, filled with specific values at given
-    positions, default numpy.nan.
-    """
-    if len(positions) == len(index):
-        series = pandas.Series(numpy.empty(len(index), dtype=values.dtype), index=index)
-        series.iloc[positions] = values
-        return series
-    series = pandas.Series(numpy.full(len(index), numpy.nan), index=index)
-    if len(positions):
-        series.iloc[positions] = values
-    return series
-
-
-def apply_indices(
-    features: geopandas.GeoDataFrame,
-    grid: GridDefinition,
-    index_i="index_i",
-    index_j="index_j",
-) -> geopandas.GeoDataFrame:
-    if features.empty:
-        logger.info("Returning empty dataframe")
-        # return an empty dataframe with the expected columns
-        empty_df = features.copy()
-        empty_df[index_i] = numpy.array([], dtype="int64")
-        empty_df[index_j] = numpy.array([], dtype="int64")
-        return empty_df
-
-    def f(geom, *_, **__):
-        return get_indices(geom, grid, index_i, index_j)
-
-    indices = features.geometry.apply(f, result_type="expand")
-    return pandas.concat([features, indices], axis="columns")
-
-
-def get_indices(
-    geom, grid: GridDefinition, index_i="index_i", index_j="index_j"
-) -> pandas.Series:
-    """Given a geometry, find the cell index (i, j) of its midpoint
-    for the enclosing grid.
-
-    N.B. There is no checking whether a geometry spans more than one cell.
-    """
-    i, j = get_cell_indices(
-        geom, nrows=grid.height, ncols=grid.width, transform=grid.transform
-    )
-
-    # Raise error if cell index would be out of bounds
-    # assert 0 <= i < t.width
-    # assert 0 <= j < t.height
-
-    # Or - special value (-1,-1) if cell would be out of bounds
-    if i >= grid.width or i < 0 or j >= grid.height or j < 0:
-        i = -1
-        j = -1
-    return pandas.Series(index=(index_i, index_j), data=[i, j])
+    return _splits_frame(features, geometry, parent, split_id, cell_i, cell_j, grid)
 
 
 def idx_to_ij(idx: int, width: int, height: int) -> tuple[int]:
@@ -698,9 +352,9 @@ def ij_to_idx(ij: tuple[int], width: int, height: int):
 def aggregate_values_to_grid(
     splits: geopandas.GeoDataFrame,
     value_column: str,
-    grid: GridDefinition,
-    index_i: str = "index_i",
-    index_j: str = "index_j",
+    grid: _GridDefinition,
+    index_i: str = "cell_i_0",
+    index_j: str = "cell_j_0",
     fill_value: float = 0.0,
     dtype=None,
 ) -> numpy.ndarray:
@@ -715,7 +369,9 @@ def aggregate_values_to_grid(
     grid
         A :class:`GridDefinition` that defines the raster bounds.
     index_i, index_j
-        Column names storing raster column (``i``) and row (``j``) indices.
+        Column names storing raster column (``i``) and row (``j``) indices
+        (default: the first grid's, as named by :func:`snail.split
+        <snail.operations.split>`).
     fill_value
         Initial fill value for cells without observations.
     dtype
@@ -775,3 +431,168 @@ def aggregate_values_to_grid(
     result[(rows, cols)] = vals
 
     return result
+
+
+# -- Deprecated in 0.7 -------------------------------------------------------
+#
+# The 0.6 functions for splitting a GeoDataFrame, and the helpers of its
+# materialised overlay, kept for one release. :func:`snail.split <snail.operations.split>` and
+# :func:`snail.overlay <snail.operations.overlay>` replace them.
+
+
+def split_linestrings(linestring_features, grid, bounded=False):
+    """Deprecated: use :func:`snail.split <snail.operations.split>`
+
+    Splits as :func:`snail.split <snail.operations.split>`, but keeps the pieces in the grid's CRS,
+    and names their cell columns "cell_i" and "cell_j".
+    """
+    deprecated("snail.intersection.split_linestrings", "snail.split")
+    return _split_linestrings(linestring_features, grid, bounded=bounded)
+
+
+def split_polygons(polygon_features, grid):
+    """Deprecated: use :func:`snail.split <snail.operations.split>`, as :func:`split_linestrings`"""
+    deprecated("snail.intersection.split_polygons", "snail.split")
+    return _split_polygons(polygon_features, grid)
+
+
+def split_polygons_experimental(polygon_features, grid):
+    """Deprecated: use :func:`snail.split <snail.operations.split>`, as :func:`split_linestrings`"""
+    deprecated("snail.intersection.split_polygons_experimental", "snail.split")
+    return _split_polygons(polygon_features, grid)
+
+
+def split_geometries(features, grid, bounded=False):
+    """Deprecated: use :func:`snail.split <snail.operations.split>`, as :func:`split_linestrings`"""
+    deprecated("snail.intersection.split_geometries", "snail.split")
+    return _split_geometries(features, grid, bounded=bounded)
+
+
+def split_points(points, _grid):
+    """Deprecated: points need no splitting; :func:`snail.split <snail.operations.split>` takes them"""
+    deprecated("snail.intersection.split_points", "snail.split")
+    return points
+
+
+def prepare_points(features):
+    """Deprecated: :func:`snail.split <snail.operations.split>` takes multi-part geometries"""
+    deprecated("snail.intersection.prepare_points", "snail.split")
+    return features.explode(ignore_index=True)
+
+
+def prepare_linestrings(features):
+    """Deprecated: :func:`snail.split <snail.operations.split>` takes multi-part geometries
+
+    Merges the parts of each MultiLineString where they join, then gives
+    each part a row of its own, resetting the index.
+    """
+    deprecated("snail.intersection.prepare_linestrings", "snail.split")
+    features.geometry = shapely.line_merge(features.geometry.values)
+    return features.explode(ignore_index=True)
+
+
+def prepare_polygons(features):
+    """Deprecated: :func:`snail.split <snail.operations.split>` takes multi-part geometries"""
+    deprecated("snail.intersection.prepare_polygons", "snail.split")
+    return features.explode(ignore_index=True)
+
+
+def generate_grid_boxes(grid):
+    """Deprecated: a box polygon for each cell of a grid"""
+    deprecated("snail.intersection.generate_grid_boxes", "shapely.box")
+    a, b, c, d, e, f = grid.transform[:6]
+    j, i = numpy.divmod(numpy.arange(grid.width * grid.height), grid.width)
+    x = [i * a + j * b + c, (i + 1) * a + (j + 1) * b + c]
+    y = [i * d + j * e + f, (i + 1) * d + (j + 1) * e + f]
+    return geopandas.GeoDataFrame(
+        geometry=shapely.box(
+            numpy.minimum(*x), numpy.minimum(*y), numpy.maximum(*x), numpy.maximum(*y)
+        ),
+        crs=grid.crs,
+    )
+
+
+def split_features_for_rasters(features, grids, split_func=None, index_prefix=""):
+    """Deprecated: use :func:`snail.split <snail.operations.split>`, which splits on several grids
+
+    As in 0.6, the cells are in columns "i_{n}" and "j_{n}". ``split_func``
+    is ignored: every geometry type is split.
+    """
+    deprecated("snail.intersection.split_features_for_rasters", "snail.split")
+    from snail.operations import split
+
+    return split(features, grids, index_prefix=index_prefix)
+
+
+def get_raster_values_for_splits(
+    splits, data, index_i="index_i", index_j="index_j"
+) -> pandas.Series:
+    """Deprecated: use :func:`snail.sampling.sample_cells`
+
+    The value of a 2D numpy, dask or xarray raster in each split's cell, as
+    in 0.6: nodata values are passed through, and cells outside the raster
+    are NaN.
+    """
+    deprecated(
+        "snail.intersection.get_raster_values_for_splits",
+        "snail.sampling.sample_cells",
+    )
+    from snail.sampling import sample_cells
+
+    if isinstance(data, xarray.DataArray):
+        data = data.data
+    values = sample_cells(data, splits[index_i], splits[index_j], nodata="keep").values
+    if numpy.ma.getmaskarray(values).any():
+        values = values.astype(numpy.result_type(values.dtype, numpy.float32))
+        values = values.filled(numpy.nan)
+    return pandas.Series(numpy.ma.getdata(values), index=splits.index)
+
+
+def _midpoint_cells(geometries, grid) -> tuple[numpy.ndarray, numpy.ndarray]:
+    """Cell (i, j) of the bounding-box midpoint of each geometry, as in 0.6
+
+    The midpoint is nudged by machine epsilon, as the C++
+    ``get_cell_indices`` did. Cells outside the grid, and empty or missing
+    geometries, are (-1, -1).
+    """
+    bounds = shapely.bounds(numpy.asarray(geometries))
+    epsilon = numpy.finfo(numpy.float64).eps
+    x = (bounds[:, 2] + bounds[:, 0]) * 0.5 + epsilon
+    y = (bounds[:, 3] + bounds[:, 1]) * 0.5 + epsilon
+    a, b, c, d, e, f = (float(v) for v in grid.transform[:6])
+    ideterminant = 1 / (a * e - b * d)
+    inverse_a, inverse_b = e * ideterminant, -b * ideterminant
+    inverse_d, inverse_e = -d * ideterminant, a * ideterminant
+    inverse_c = -c * inverse_a - f * inverse_b
+    inverse_f = -c * inverse_d - f * inverse_e
+    with numpy.errstate(invalid="ignore"):
+        col = numpy.floor(x * inverse_a + y * inverse_b + inverse_c)
+        row = numpy.floor(x * inverse_d + y * inverse_e + inverse_f)
+    outside = ~(
+        numpy.isfinite(col)
+        & numpy.isfinite(row)
+        & (col >= 0)
+        & (row >= 0)
+        & (col < grid.width)
+        & (row < grid.height)
+    )
+    i = numpy.where(outside, -1, numpy.nan_to_num(col)).astype(numpy.int64)
+    j = numpy.where(outside, -1, numpy.nan_to_num(row)).astype(numpy.int64)
+    return i, j
+
+
+def apply_indices(features, grid, index_i="index_i", index_j="index_j"):
+    """Deprecated: :func:`snail.split <snail.operations.split>` gives each piece its cell"""
+    deprecated("snail.intersection.apply_indices", "snail.split")
+    i, j = _midpoint_cells(features.geometry.values, grid)
+    indexed = features.copy()
+    indexed[index_i] = i
+    indexed[index_j] = j
+    return indexed
+
+
+def get_indices(geom, grid, index_i="index_i", index_j="index_j") -> pandas.Series:
+    """Deprecated: :func:`snail.split <snail.operations.split>` gives each piece its cell"""
+    deprecated("snail.intersection.get_indices", "snail.split")
+    i, j = _midpoint_cells([geom], grid)
+    return pandas.Series(index=(index_i, index_j), data=[i[0], j[0]])

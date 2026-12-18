@@ -15,72 +15,42 @@ namespace snail::operations {
 using geometry::Coord;
 using geometry::Ring;
 
-
-/// Does any part of a straight line segment intersect the grid extent, either
-/// partially (i.e. crossing one or more of bounding box lines) or entirely.
-bool segmentIntersectsGridBounds(const geometry::Line &line, const grid::Grid &raster) {
-  // If either endpoint or both falls within the grid extent, the line segment
-  // intersects
-  auto xy0 = line.start;
-  auto xy1 = line.end;
-  if (pointInBounds(xy0, raster) || pointInBounds(xy1, raster)) {
+/// Clip the segment to [0, width] x [0, height] in grid coordinates, using
+/// its original parameterisation (Liang-Barsky).
+static std::optional<std::pair<double, double>> clipSegmentToExtent(const Coord a, const Coord b,
+                                                                    const double width, const double height) {
+  double t0 = 0.0;
+  double t1 = 1.0;
+  // keep the part of the segment where p * t <= q
+  auto clip = [&](const double p, const double q) {
+    if (p == 0.0) {
+      return q >= 0.0;
+    }
+    const double t = q / p;
+    if (p < 0.0) {
+      if (t > t1) {
+        return false;
+      }
+      t0 = std::max(t0, t);
+    } else {
+      if (t < t0) {
+        return false;
+      }
+      t1 = std::min(t1, t);
+    }
     return true;
+  };
+  const double dx = b.x - a.x;
+  const double dy = b.y - a.y;
+  if (!clip(-dx, a.x) || !clip(dx, width - a.x) || !clip(-dy, a.y) || !clip(dy, height - a.y)) {
+    return std::nullopt;
   }
-
-  // Pick out grid bounding box coordinates
-  auto ll = raster.ll;
-  auto ur = raster.ur;
-  const double xmin = ll.x;
-  const double ymin = ll.y;
-  const double xmax = ur.x;
-  const double ymax = ur.y;
-
-  // Pick out line endpoint coordinates
-  const double x0 = xy0.x;
-  const double y0 = xy0.y;
-  const double x1 = xy1.x;
-  const double y1 = xy1.y;
-  const double line_xmin = std::min(x0, x1);
-  const double line_xmax = std::max(x0, x1);
-  const double line_ymin = std::min(y0, y1);
-  const double line_ymax = std::max(y0, y1);
-
-  auto crosses_x = [&](const double &xtest) {
-    // Does line cross the vertical ray at xtest?
-    if (line_xmin <= xtest && xtest <= line_xmax) {
-      // If line is vertical, does it overlap y range?
-      if (line_xmin == line_xmax) {
-        return std::max(line_ymin, ymin) <= std::min(line_ymax, ymax);
-      }
-      // Else does the crossing point overlap y range?
-      const double ycross = y0 + (xtest - x0) * (y1 - y0) / (x1 - x0);
-      return ymin <= ycross && ycross <= ymax;
-    }
-    return false;
-  };
-
-  auto crosses_y = [&](const double &ytest) {
-    // Does line cross the horizontal ray at ytest?
-    if (line_ymin <= ytest && ytest <= line_ymax) {
-      // If line is horizontal, does it overlap x range?
-      if (line_ymin == line_ymax) {
-        return std::max(line_xmin, xmin) <= std::min(line_xmax, xmax);
-      }
-      // Else does the crossing point overlap x range?
-      const double xcross = x0 + (ytest - y0) * (x1 - x0) / (y1 - y0);
-      return xmin <= xcross && xcross <= xmax;
-    }
-    return false;
-  };
-
-  return crosses_x(xmin) || crosses_x(xmax) || crosses_y(ymin) || crosses_y(ymax);
+  return std::pair{t0, t1};
 }
 
 bool pointInBounds(const geometry::Coord &pt, const grid::Grid &raster) {
-  auto ll = raster.ll;
-  auto ur = raster.ur;
-
-  return pt.x >= ll.x && pt.x <= ur.x && pt.y >= ll.y && pt.y <= ur.y;
+  const Coord g = raster.world_to_grid * pt;
+  return g.x >= 0.0 && g.x <= raster.ncols && g.y >= 0.0 && g.y <= raster.nrows;
 };
 
 using linestr = std::vector<geometry::Coord>;
@@ -182,6 +152,9 @@ struct CellIndex {
     return column == other.column && row == other.row;
   }
   bool operator!=(const CellIndex &other) const { return !(*this == other); }
+
+  /// As the public Cell a piece is recorded in
+  Cell cell() const { return Cell{column, row}; }
 };
 
 /// A piece of a polygon ring lying within a single grid cell, as a span of
@@ -425,6 +398,7 @@ void appendCellBoxRun(long from, long to, long row, PolygonPieces &pieces) {
     pieces.ring_offsets.push_back(base +
                                   static_cast<std::size_t>(k - from + 1) * 5);
     pieces.polygon_offsets.push_back(pieces.ring_offsets.size() - 1);
+    pieces.cells.push_back(Cell{k, row});
   }
 }
 
@@ -458,7 +432,8 @@ Coord ringInsidePoint(const Coord *points, std::size_t count, double area2) {
 /// crossings on each axis is known before the walk, so the loop is a merge
 /// of two monotone sequences with no per-crossing sign tests.
 template <class Emit>
-void forEachCrossing(const Coord a, const Coord b, Emit &&emit) {
+void forEachCrossing(const Coord a, const Coord b, Emit &&emit,
+                     const std::optional<std::pair<double, double>> &interval = std::nullopt) {
   const double dx = b.x - a.x;
   const double dy = b.y - a.y;
 
@@ -468,16 +443,24 @@ void forEachCrossing(const Coord a, const Coord b, Emit &&emit) {
   // step keeps the loop free of sign branches.
   const double sx = (dx >= 0) ? 1.0 : -1.0;
   const double sy = (dy >= 0) ? 1.0 : -1.0;
-  double kx = (dx >= 0) ? std::floor(a.x) + 1 : std::ceil(a.x) - 1;
-  double ky = (dy >= 0) ? std::floor(a.y) + 1 : std::ceil(a.y) - 1;
-  long nx = (dx == 0)
-                ? 0
-                : static_cast<long>(std::max(
-                      0.0, sx * (b.x - kx) + (isInteger(b.x) ? 0.0 : 1.0)));
-  long ny = (dy == 0)
-                ? 0
-                : static_cast<long>(std::max(
-                      0.0, sy * (b.y - ky) + (isInteger(b.y) ? 0.0 : 1.0)));
+  auto levels = [&](double start, double end, double delta, double sign) {
+    double first = (sign > 0) ? std::floor(start) + 1 : std::ceil(start) - 1;
+    double last = (sign > 0) ? std::ceil(end) - 1 : std::floor(end) + 1;
+    if (interval) {
+      // Include the nearest integer level just beyond each clipped endpoint.
+      // The emitter filters against the extent using the original segment's
+      // crossing positions, including crossings that snap onto grid corners.
+      const double clipped_first = std::fma(interval->first, delta, start);
+      const double clipped_last = std::fma(interval->second, delta, start);
+      first =
+          (sign > 0) ? std::max(first, std::floor(clipped_first)) : std::min(first, std::ceil(clipped_first));
+      last = (sign > 0) ? std::min(last, std::ceil(clipped_last)) : std::max(last, std::floor(clipped_last));
+    }
+    const long count = (delta == 0) ? 0 : static_cast<long>(std::max(0.0, sign * (last - first) + 1));
+    return std::pair{first, count};
+  };
+  auto [kx, nx] = levels(a.x, b.x, dx, sx);
+  auto [ky, ny] = levels(a.y, b.y, dy, sy);
 
   // Divide rather than multiply by a reciprocal: the crossing positions
   // must come out bit for bit the same as they would from any other
@@ -872,7 +855,7 @@ void assembleCell(const CellIndex index, Piece *first, Piece *last,
                                  work.arena.begin() + ring.end);
       results.endRing();
     }
-    results.endPolygon();
+    results.endPolygon(index.cell());
   }
 
   // A hole with no region around it means the rest of the cell is covered
@@ -886,7 +869,7 @@ void assembleCell(const CellIndex index, Piece *first, Piece *last,
                                work.arena.begin() + ring.begin,
                                work.arena.begin() + ring.end);
     results.endRing();
-    results.endPolygon();
+    results.endPolygon(index.cell());
   }
 }
 
@@ -1101,6 +1084,7 @@ void splitPolygonGridPieces(const std::vector<CoordSpan> &rings_in,
   reserveAtLeast(results.ring_offsets, results.ring_offsets.size() + interior);
   reserveAtLeast(results.polygon_offsets,
                  results.polygon_offsets.size() + interior);
+  reserveAtLeast(results.cells, results.cells.size() + interior);
 
   for (std::size_t start = 0; start < boundary.size();) {
     const long row = boundary[start].cell.row;
@@ -1167,6 +1151,16 @@ splitPolygonGrid(const std::vector<linestr> &rings_in, const grid::Grid &grid) {
   return polygons;
 }
 
+Cell pointCell(const geometry::Coord &point, const grid::Grid &grid) {
+  // snapped as the splitters snap vertices, so that a point the transform
+  // leaves a hair off a grid line is on it, as a line's vertex would be
+  Coord g = grid.world_to_grid * point;
+  if (!std::isfinite(g.x) || !std::isfinite(g.y)) {
+    return Cell{-1, -1};
+  }
+  return Cell{static_cast<int64_t>(std::floor(snapped(g.x))), static_cast<int64_t>(std::floor(snapped(g.y)))};
+}
+
 /// The cell a segment lies in. Its endpoints may sit on cell borders, so
 /// the midpoint decides; a segment running along a grid line is taken to
 /// belong to the cell above or to the right of it, matching how
@@ -1224,18 +1218,24 @@ void splitLineStringGrid(CoordSpan coordinates, const grid::Grid &grid,
   nodes.push_back(line.front());
   node_source.push_back(line_source.front());
   for (std::size_t i = 0; i + 1 < line.size(); i++) {
-    const bool segment_intersects_grid =
-        !bounded || segmentIntersectsGridBounds(
-                        geometry::Line(coordinates[line_source[i]],
-                                       coordinates[line_source[i + 1]]),
-                        grid);
-    forEachCrossing(line[i], line[i + 1], [&](const Coord crossing) {
-      if (segment_intersects_grid &&
-          (!bounded || withinGrid(crossing)) && !(nodes.back() == crossing)) {
+    auto appendCrossing = [&](const Coord crossing) {
+      if ((!bounded || withinGrid(crossing)) && !(nodes.back() == crossing)) {
         nodes.push_back(crossing);
         node_source.push_back(computed);
       }
-    });
+    };
+    if (!bounded) {
+      forEachCrossing(line[i], line[i + 1], appendCrossing);
+    } else if (clipSegmentToExtent(grid.world_to_grid * coordinates[line_source[i]],
+                                   grid.world_to_grid * coordinates[line_source[i + 1]], grid.ncols,
+                                   grid.nrows)) {
+      // Check the original segment first so snapping cannot bring a
+      // segment just outside the extent into it.
+      const auto interval = clipSegmentToExtent(line[i], line[i + 1], grid.ncols, grid.nrows);
+      if (interval) {
+        forEachCrossing(line[i], line[i + 1], appendCrossing, interval);
+      }
+    }
     if (!(nodes.back() == line[i + 1])) {
       nodes.push_back(line[i + 1]);
       node_source.push_back(line_source[i + 1]);
@@ -1247,27 +1247,32 @@ void splitLineStringGrid(CoordSpan coordinates, const grid::Grid &grid,
 
   // Run of consecutive spans sharing a cell becomes one piece. Taking the
   // cell span by span, rather than breaking at every node, keeps a vertex
-  // which only touches a grid line from cutting the line in two.
-  auto emit = [&](std::size_t from, std::size_t to) {
+  // which only touches a grid line from cutting the line in two. A piece is
+  // recorded in the cell of its first span: every span of it shares that
+  // cell, except in a bounded split's stretch outside the grid, which runs
+  // through several cells that are all outside it.
+  auto emit = [&](std::size_t from, std::size_t to, CellIndex cell) {
     for (std::size_t k = from; k <= to; k++) {
       pieces.coordinates.push_back(node_source[k] < computed
                                        ? coordinates[node_source[k]]
                                        : grid.grid_to_world * nodes[k]);
     }
-    pieces.endPiece();
+    pieces.endPiece(cell.cell());
   };
 
   std::size_t start = 0;
-  CellIndex current = segmentCell(nodes[0], nodes[1]);
+  CellIndex first = segmentCell(nodes[0], nodes[1]);
+  CellIndex current = first;
   for (std::size_t k = 1; k + 1 < nodes.size(); k++) {
     CellIndex cell = segmentCell(nodes[k], nodes[k + 1]);
     if (cell != current && (!bounded || withinGrid(nodes[k]))) {
-      emit(start, k);
+      emit(start, k, first);
       start = k;
+      first = cell;
     }
     current = cell;
   }
-  emit(start, nodes.size() - 1);
+  emit(start, nodes.size() - 1, first);
 }
 
 } // namespace snail::operations

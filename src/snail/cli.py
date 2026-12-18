@@ -2,33 +2,86 @@ import argparse
 import logging
 import os
 import sys
+import warnings
 from pathlib import Path
 
 import pandas
 
-from snail.intersection import GridDefinition
+from snail._deprecation import REMOVED_IN
+from snail.grid import GridDefinition
 from snail.io import (
-    read_features,
+    arrow_crs,
+    is_parquet,
+    open_feature_batches,
     read_layer_names,
-    read_raster_metadata,
-    write_features,
+    write_feature_batches,
+    write_split_dataset,
 )
-from snail.overlay import (
-    overlay_raster,
-    overlay_rasters,
-    parse_bands,
-    split_features,
-)
+from snail.operations import overlay
+from snail.operations import split as split_along
+from snail.rasters import parse_bands, raster_key
 
 # Module-level logger
 logger = logging.getLogger(__name__)
+
+
+def _add_paired_arguments(parser):
+    parser.add_argument(
+        "--id-column",
+        type=str,
+        required=False,
+        help="Feature column identifying each piece's feature in the Zarr store "
+        "(default: pieces are labelled by split_id and cell indices only)",
+    )
+    parser.add_argument(
+        "--coords",
+        type=str,
+        nargs="+",
+        default=(),
+        help="Other feature columns to label pieces with in the Zarr store",
+    )
+
+
+def _add_lazy_rasters_argument(parser):
+    # accepted and ignored until 0.8: rasters are always read in windows
+    parser.add_argument("--lazy-rasters", action="store_true", help=argparse.SUPPRESS)
+
+
+def _check_paired_output(output):
+    """Exit unless paired output can be written next to ``output``"""
+    if not is_parquet(output):
+        sys.exit(
+            "Error: Expected a GeoParquet (.parquet, .geoparquet or .gpq) output to "
+            "pair with a Zarr store"
+        )
+
+
+def _write(splits, output, *, layer=None, zarr_path=None, args=None):
+    if zarr_path is None:
+        write_feature_batches(splits, output, layer=layer)
+        return
+    logger.info("Writing %s and %s", output, zarr_path)
+    try:
+        write_split_dataset(
+            splits,
+            output,
+            zarr_path,
+            id_column=args.id_column,
+            coords=args.coords,
+            chunk_size=args.batch_size,
+        )
+    except ValueError as error:
+        sys.exit(f"Error: Writing {output} and {zarr_path}: {error}")
 
 
 def snail(args=None):
     """snail command"""
     parser = argparse.ArgumentParser(prog="snail")
     parser.add_argument("--verbose", "-v", action="count", default=0)
-    parser.add_argument("-x", "--experimental", action="store_true")
+    # accepted and ignored until 0.8: there is one splitter
+    parser.add_argument(
+        "-x", "--experimental", action="store_true", help=argparse.SUPPRESS
+    )
     subparsers = parser.add_subparsers(help="Run a command")
 
     parser_split = subparsers.add_parser(
@@ -110,9 +163,22 @@ def snail(args=None):
         "in one column per band, named '{column}_band_{n}'",
     )
     parser_split.add_argument(
-        "--lazy-rasters",
-        action="store_true",
-        help=("Read raster bands lazily with xarray/dask when attributing values."),
+        "--max-raster-memory-mb",
+        type=float,
+        default=256,
+        help="Total MiB of planned raster read windows across threads (default: 256)",
+    )
+    parser_split.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="Threads reading raster windows (default: half the CPUs, 1 to 4)",
+    )
+    parser_split.add_argument(
+        "--batch-size",
+        type=int,
+        default=65_536,
+        help="Maximum feature/split rows per streaming batch (default: 65536)",
     )
     parser_split.add_argument(
         "-o",
@@ -120,8 +186,18 @@ def snail(args=None):
         type=str,
         required=True,
         help="Output file (any geopandas-supported format, or GeoParquet if "
-        "the extension is '.parquet' or '.geoparquet')",
+        "the extension is '.parquet', '.geoparquet' or '.gpq')",
     )
+    parser_split.add_argument(
+        "-z",
+        "--output-zarr",
+        type=str,
+        required=False,
+        help="Zarr store to write raster values to, beside a GeoParquet "
+        "--output holding the split features (requires --attribute)",
+    )
+    _add_paired_arguments(parser_split)
+    _add_lazy_rasters_argument(parser_split)
     parser_split.set_defaults(func=split)
 
     parser_process = subparsers.add_parser(
@@ -148,13 +224,46 @@ def snail(args=None):
         help="CSV file with raster layers",
     )
     parser_process.add_argument(
-        "--lazy-rasters",
-        action="store_true",
-        help="Read raster bands lazily with xarray/dask during processing.",
+        "--max-raster-memory-mb",
+        type=float,
+        default=256,
+        help="Total MiB of planned raster read windows across threads (default: 256)",
     )
+    parser_process.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="Threads reading raster windows (default: half the CPUs, 1 to 4)",
+    )
+    parser_process.add_argument(
+        "--batch-size",
+        type=int,
+        default=65_536,
+        help="Maximum feature/split rows per streaming batch (default: 65536)",
+    )
+    parser_process.add_argument(
+        "-z",
+        "--output-zarr",
+        action="store_true",
+        help="Write raster values to a Zarr store beside each GeoParquet "
+        "output, named as the output with a '.zarr' extension",
+    )
+    _add_paired_arguments(parser_process)
+    _add_lazy_rasters_argument(parser_process)
     parser_process.set_defaults(func=process)
 
     args = parser.parse_args(args)
+    for option, given in [
+        ("-x/--experimental", args.experimental),
+        ("--lazy-rasters", getattr(args, "lazy_rasters", False)),
+    ]:
+        if given:
+            warnings.warn(
+                f"{option} is deprecated, has no effect, and will be removed in "
+                f"snail {REMOVED_IN}",
+                FutureWarning,
+                stacklevel=2,
+            )
 
     # Enable logging
     if args.verbose > 2:
@@ -196,7 +305,7 @@ def split(args):
         sys.exit("Error: Expected either --layer or --all-layers, not both")
 
     if args.raster:
-        grid, _ = read_raster_metadata(args.raster)
+        grid = GridDefinition.from_raster(args.raster)
     else:
         width = args.width
         height = args.height
@@ -208,6 +317,13 @@ def split(args):
         grid = None  # read CRS from features
     logger.info(f"Splitting {grid=}")
 
+    if args.output_zarr is not None:
+        if not (args.attribute and args.raster):
+            sys.exit("Error: Expected --attribute and --raster to write --output-zarr")
+        if args.all_layers:
+            sys.exit("Error: Expected a single layer to write --output-zarr")
+        _check_paired_output(args.output)
+
     if args.all_layers:
         if Path(args.output).suffix.lower() != ".gpkg":
             sys.exit(
@@ -218,30 +334,39 @@ def split(args):
         layers = [args.layer]
 
     for layer in layers:
-        features = read_features(Path(args.features), layer)
-        if grid is None:
-            layer_grid = GridDefinition(
-                features.crs, width, height, tuple(affine_transform)
-            )
-        else:
-            layer_grid = grid
+        with open_feature_batches(
+            Path(args.features), layer, args.batch_size
+        ) as features:
+            if grid is None:
+                layer_grid = GridDefinition(
+                    arrow_crs(features.schema),
+                    width,
+                    height,
+                    tuple(affine_transform),
+                )
+            else:
+                layer_grid = grid
 
-        if args.attribute and args.raster:
-            splits = overlay_raster(
-                features,
-                args.raster,
-                bands=args.band,
-                column=args.column,
-                experimental=args.experimental,
-                lazy=args.lazy_rasters,
-            )
-        else:
-            splits = split_features(features, layer_grid, args.experimental)
+            if args.attribute and args.raster:
+                key = raster_key(args.raster) if args.column is None else args.column
+                splits = overlay(
+                    features,
+                    {key: args.raster},
+                    bands=args.band,
+                    max_raster_memory_mb=args.max_raster_memory_mb,
+                    batch_size=args.batch_size,
+                    threads=args.threads,
+                )
+            else:
+                splits = split_along(features, layer_grid, batch_size=args.batch_size)
 
-        if args.all_layers:
-            write_features(splits, args.output, layer=layer)
-        else:
-            write_features(splits, args.output)
+            _write(
+                splits,
+                args.output,
+                layer=layer if args.all_layers else None,
+                zarr_path=args.output_zarr,
+                args=args,
+            )
 
 
 def process(args):
@@ -269,13 +394,18 @@ def process(args):
     # fill in default output paths where not specified
     rasters_name = Path(args.rasters).stem
     vector_layers = _fill_output_paths(vector_layers, rasters_name)
+    if args.output_zarr:
+        for output_path in vector_layers.output_path:
+            _check_paired_output(output_path)
 
     for vector_layer in vector_layers.itertuples():
         _process_layer(
             vector_layer,
             rasters,
-            experimental=args.experimental,
-            lazy=args.lazy_rasters,
+            max_raster_memory_mb=args.max_raster_memory_mb,
+            batch_size=args.batch_size,
+            threads=args.threads,
+            args=args,
         )
 
 
@@ -283,8 +413,10 @@ def _process_layer(
     vector_layer,
     rasters,
     *,
-    experimental: bool = False,
-    lazy: bool = False,
+    max_raster_memory_mb: float = 256,
+    batch_size: int = 65_536,
+    threads: int | None = None,
+    args=None,
 ):
     vector_path = Path(vector_layer.path)
     layer = getattr(vector_layer, "layer", None)
@@ -292,11 +424,20 @@ def _process_layer(
         layer = None
     logger.info("Processing %s layer %s", vector_path.name, layer)
 
-    features = read_features(vector_path, layer)
-    logger.info("Features CRS %s", features.crs)
-
-    with_data = overlay_rasters(features, rasters, experimental=experimental, lazy=lazy)
-    write_features(with_data, vector_layer.output_path)
+    with open_feature_batches(vector_path, layer, batch_size) as features:
+        logger.info("Features CRS %s", arrow_crs(features.schema))
+        with_data = overlay(
+            features,
+            rasters,
+            max_raster_memory_mb=max_raster_memory_mb,
+            batch_size=batch_size,
+            threads=threads,
+        )
+        output_path = Path(vector_layer.output_path)
+        zarr_path = None
+        if args is not None and args.output_zarr:
+            zarr_path = output_path.with_suffix(".zarr")
+        _write(with_data, output_path, zarr_path=zarr_path, args=args)
 
 
 def _expand_layers(vector_layers: pandas.DataFrame) -> pandas.DataFrame:

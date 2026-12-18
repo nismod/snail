@@ -28,7 +28,7 @@ If any of these cause difficulties, try using a
 [conda](https://docs.conda.io/en/latest/miniconda.html) environment:
 
     conda env create -n snail_env \
-        python=3.11 geopandas shapely rasterio python-igraph
+        python=3.13 geopandas shapely rasterio python-igraph
     conda activate snail_env
     pip install nismod-snail
 
@@ -42,158 +42,53 @@ If all worked okay, you should be able to run python and import snail:
     NAME
         snail - snail - the spatial networks impact assessment library
 
-## Using snail as a Python library
+## Using snail
 
-The high-level `snail.overlay_raster` and `snail.overlay_rasters` functions
-split vector features (points, lines or polygons) along the cells of a raster
-grid and attribute the raster cell values to each split feature:
+`snail.overlay` splits vector features (points, lines or polygons) along the
+cells of raster grids, and attributes each piece the raster values of its cell:
 
 ```python
 >>> import geopandas
 >>> import snail
 
->>> features = geopandas.read_file("lines.geojson")
->>> splits = snail.overlay_raster(features, "gridded_data.tif")
->>> splits.to_file("split_lines_with_raster_values.gpkg")
-```
-
-The result contains one row per split feature (each feature is split wherever
-it crosses a raster cell boundary), with the input feature attributes, cell
-indices in columns `index_i` and `index_j`, and one column of raster values
-per band. Values from a single-band raster are attributed under the raster
-filename stem (e.g. `gridded_data`) or the name given as `column`; values from
-a multi-band raster are attributed under `"{column}_band_{n}"` for each band
-`n`, or select bands with `bands`:
-
-```python
->>> splits = snail.overlay_raster(
-...     features, "gridded_data.tif", bands=[1, 2], column="depth"
+>>> features = geopandas.read_file("roads.gpkg")
+>>> pieces = snail.overlay(
+...     features, {"rp100": "flood_rp100.tif", "rp1000": "flood_rp1000.tif"}
 ... )
->>> splits.columns
-Index([..., 'index_i', 'index_j', 'depth_band_1', 'depth_band_2'], dtype='object')
+>>> pieces[["split_id", "cell_i_0", "cell_j_0", "rp100", "rp1000"]]
 ```
 
-If the features and raster are in different coordinate reference systems, the
-features are implicitly reprojected to the raster CRS for splitting and value
-lookup, then returned in their original CRS. Rasters can be given as file
-paths or open rasterio datasets.
+Each piece keeps its feature's columns and index label, and gains a `split_id`
+numbering its feature's pieces, its cell in `cell_i_0` and `cell_j_0`, and a
+column of values per raster. Pieces in nodata cells, or outside a raster, have
+null values.
 
-`snail.overlay_rasters` intersects all features with all rasters in one call,
-splitting on each distinct grid and attributing one column per raster band.
-Pass a list of raster paths, or a `pandas.DataFrame` with columns `path`
-(required), `bands` (optional band numbers, e.g. `"1,2,3"`, defaulting to all
-bands) and `key` (optional output column name, defaulting to the raster
-filename stem):
+`snail.split` splits features along a `snail.GridDefinition` without reading
+any values:
 
 ```python
->>> import pandas
->>> rasters = pandas.DataFrame({
-...     "path": ["flood_rp100.tif", "flood_rp1000.tif"],
-...     "key": ["rp100", "rp1000"],
-... })
->>> splits = snail.overlay_rasters(features, rasters)
+>>> grid = snail.GridDefinition.from_raster("flood_rp100.tif")
+>>> pieces = snail.split(features, grid)
 ```
 
-Lower-level building blocks (grid definitions, splitting, cell indexing,
-value lookup) are available in `snail.intersection`, and helpers for reading
-and writing files in `snail.io`.
+Rasters can be paths or URLs, rasterio datasets, or xarray DataArrays and
+Datasets with any number of dimensions. Given a path to a vector file or an
+Arrow stream instead of a GeoDataFrame, both functions return a lazy
+`pyarrow.RecordBatchReader`, to overlay layers larger than memory. Raster reads
+run in several threads within a memory budget, and results can be written as a
+GeoParquet file of pieces paired with a Zarr store of their values.
 
-## Using the `snail` command
-
-Once installed, you can use `snail` directly from the command line.
-
-Split features on a grid defined by its transform, width and height:
+The same works from the command line:
 
 ```bash
-snail split \
-    --features input.shp \
-    --transform 1 0 -180 0 -1 90 \
-    --width 360 \
-    --height 180 \
-    --output split.gpkg
+snail split --features roads.gpkg --raster flood_rp100.tif --attribute \
+    --output pieces.parquet
+snail process --features features.csv --rasters rasters.csv
 ```
 
-Split features on a grid defined by a GeoTIFF, optionally adding the values from
-each raster band to each split feature as a new attribute:
-
-```bash
-snail split \
-    --features lines.geojson \
-    --raster gridded_data.tif \
-    --attribute \
-    --lazy-rasters \
-    --output split_lines_with_raster_values.geojson
-```
-
-Adding `--lazy-rasters` keeps large raster bands on disk and fetches values
-lazily via `xarray`/`dask`.
-
-Input features can be any vector format readable by geopandas (GeoPackage,
-Shapefile, GeoJSON, GeoParquet...), and the output format is picked from the
-output file extension (`.parquet` or `.geoparquet` for GeoParquet). Pick a
-layer from a multi-layer file with `--layer NAME`, or split every layer with
-`--all-layers` (writing each to a layer of a GeoPackage output). Attributed
-values from a single-band raster are stored in a column named by `--column`
-(default: raster filename stem); a multi-band raster attributes one column
-per band, named `"{column}_band_{n}"`, with bands selected by e.g. `--band 1 2`
-(default: all bands).
-
-Split multiple vector feature files along the grids defined by multiple raster
-files, attributing all raster values:
-
-```bash
-snail process -fs features.csv -rs rasters.csv
-```
-
-`snail process` calculates all features intersected with all rasters: each
-row of the features CSV is split against every distinct raster grid and
-produces one output file, with one column of attributed values per raster
-file/band.
-
-At a minimum, each CSV has a column `path` with the path to each file (relative
-to `--directory`, if given). Optional columns in the features CSV:
-
-- `layer`: layer name to read from a multi-layer file. Use `*` to process
-  every layer in the file (one output file per layer).
-- `output_path`: where to write the split and attributed features. If not
-  provided, outputs are named `"{features_stem}_{layer}__{rasters_csv_stem}.parquet"`
-  next to the input file (layer part omitted if no layer is specified). The
-  output format is picked from the file extension, as for `snail split`.
-
-Optional columns in the rasters CSV:
-
-- `bands`: band numbers to attribute, e.g. `1` or `"1,2,3"` (default: all bands).
-- `key`: output column name (multi-band rasters attribute one column per band,
-  named `"{key}_band_{n}"`). If not provided, keys are generated from any other
-  metadata columns (e.g. a `hazard` column with value `flood` gives key
-  `hazard:flood`), falling back to the raster path.
-
-The `--lazy-rasters` flag can be supplied to `snail process` when working with
-large rasters.
-
-### Transform
-
-A note on `transform` - these six numbers define the transform from `i,j` cell
-index (column/row) coordinates in the rectangular grid to `x,y` geographic
-coordinates, in the coordinate reference system of the input and output files.
-They effectively form the first two rows of a 3x3 matrix:
-
-```
-| x |   | a  b  c | | i |
-| y | = | d  e  f | | j |
-| 1 |   | 0  0  1 | | 1 |
-```
-
-In cases without shear or rotation, `a` and `e` define scaling or grid cell
-size, while `c` and `f` define the offset or grid upper-left corner:
-
-```
-| x_scale 0       x_offset |
-| 0       y_scale y_offset |
-| 0       0       1        |
-```
-
-See [`rasterio/affine`](https://github.com/rasterio/affine#usage) and [GDAL Raster Data Model](https://gdal.org/user/raster_data_model.html#affine-geotransform) for more documentation.
+See the [documentation](https://nismod.github.io/snail/) for the overlay guide,
+the command line, tutorials and the API reference, and the
+[changelog](CHANGELOG.rst) for what changed between versions.
 
 ## Damage curve library
 
@@ -216,137 +111,9 @@ array([0.     , 0.410105, 0.82021 ])
 
 ## Development
 
-Clone this repository using [GitHub Desktop](https://desktop.github.com/) or on
-the command line:
-
-    git clone git@github.com:nismod/snail.git
-
-Change directory into the root of the project:
-
-    cd snail
-
-To create and activate a conda environment with snail's dependencies installed:
-
-    conda env create -f environment.yml
-    conda activate snail-dev
-
-Run this to install the source code as a package:
-
-    pip install .
-
-If you're working on snail itself, install it as "editable" along with test and
-development packages:
-
-    pip install -e .[dev,docs,tutorials]
-
-Run tests using [pytest](https://docs.pytest.org/en/latest/) and
-[pytest-cov](https://pytest-cov.readthedocs.io) to check coverage:
-
-    pytest --cov=snail --cov-report=term-missing
-
-Run a formatter ([black](https://github.com/psf/black)) to fix code
-formatting:
-
-    black src/snail
-
-Build the docs:
-
-    rm -r docs/build
-    rm -r docs/source/tutorials
-    cp -r tutorials docs/source/
-    pushd docs
-    sphinx-apidoc -M -o source/api ../src/snail/ --force
-    make html
-    popd
-
-Serve the HTML docs locally:
-
-    cd docs/build/html
-    python -m http.server
-
-### Benchmarks
-
-The repository includes benchmarks for the polygon and linestring splitting
-implementations. Run these commands from the repository root after installing
-the development environment and building the C++ targets:
-
-```bash
-cmake -Bbuild ./extension
-cmake --build build
-./build/run_benchmarks
-```
-
-This measures the C++ splitting core without Python conversion overhead. For a
-Python-level comparison, run:
-
-```bash
-python scripts/benchmark_split.py
-```
-
-The Python benchmark still compares `split_polygons` (the Shapely/GEOS overlay
-implementation) with `split_polygons_experimental` (the C++ per-cell
-implementation). It reports timings and piece counts, and checks that both
-implementations conserve polygon area. Results are machine-dependent; use the
-same environment and workload when comparing changes.
-
-Recent run in the `snail-dev` environment:
-
-| Workload | Overlay | Experimental | Speedup | Pieces |
-| --- | ---: | ---: | ---: | ---: |
-| 500 small buildings | 119.7 ms | 2.8 ms | 42.7× | 725 |
-| 50 medium circles | 458.5 ms | 11.9 ms | 38.4× | 18,051 |
-| 1 large circle | 215.8 ms | 4.5 ms | 47.5× | 6,528 |
-
-### C++ library
-
-The C++ library in `extension/src` contains the core routines to find intersections of
-lines with raster grids.
-
-Before working on the C++ library, fetch source code for Catch2 unit testing
-library (this is included as a git submodule):
-
-    git submodule update --init --recursive
-
-Build the library and run tests:
-
-    cmake -Bbuild ./extension
-    cmake --build build/
-    ./build/run_tests
-
-Run code style auto-formatting:
-
-    clang-format -i extension/src/*.{cpp,hpp}
-
-Run lints and checks:
-
-    clang-tidy --checks 'cppcoreguidelines-*' extension/src/*.{cpp,hpp}
-
-This may need some includes for `pybind11` - which will vary depending on your
-python installation. For example, with python via miniconda:
-
-    clang-tidy --checks 'cppcoreguidelines-*' extension/src/* -- \
-        -I/home/username/miniconda3/include/python3.12/ \
-        -I./pybind11/include/
-
-Or with C++ headers installed on a Linux machine:
-
-    clang-tidy --checks 'cppcoreguidelines-*' extension/src/* -- \
-        -std=c++14  \
-        -I/usr/include/x86_64-linux-gnu/c++/11 \
-        -I/usr/include/c++/11 \
-        -I{$PWD}/extension/extern/pybind11/include \
-        -I/usr/include/python3.12
-
-
-### Integration of C++ and Python using pybind11
-
-The `snail.core.intersections` module is built using `pybind11` with
-`scikit-build-core` (see [docs](https://scikit-build-core.readthedocs.io/en/latest/))
-
-- `extension/src/intersections.cpp` defines the module interface using the
-  `PYBIND11_MODULE` macro
-- `pyproject.toml` defines the build requirements for snail, which includes
-  pybind11 and scikit-build-core
+See [Development](https://nismod.github.io/snail/development.html) in the
+documentation, or `docs/source/development.rst`, to set up, test and benchmark
+snail and its C++ library.
 
 ## Acknowledgments
 

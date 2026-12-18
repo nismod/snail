@@ -1,32 +1,24 @@
 import math
-import os
 import random
 
 import geopandas as gpd
 import numpy as np
-import pandas as pd
 import pytest
 import shapely
 from hilbertcurve.hilbertcurve import HilbertCurve
 from numpy.testing import assert_array_equal
-from pandas.testing import assert_series_equal
 from rasterio.crs import CRS
 from shapely import box
 from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.polygon import LinearRing, orient
 from snail.core.intersections import split_linestring as core_split_linestring
 
-from snail.intersection import (
-    GridDefinition,
-    aggregate_values_to_grid,
-    apply_indices,
-    generate_grid_boxes,
-    get_raster_values_for_splits,
-    split_geometries,
-    split_linestrings,
-    split_polygons,
-    split_polygons_experimental,
-)
+import snail
+from snail.grid import GridDefinition
+from snail.intersection import _split_geometries as split_geometries
+from snail.intersection import _split_linestrings as split_linestrings
+from snail.intersection import _split_polygons as split_polygons
+from snail.intersection import aggregate_values_to_grid
 
 
 @pytest.fixture
@@ -145,58 +137,6 @@ def grid():
     return GridDefinition(crs=None, width=4, height=4, transform=(1, 0, 0, 0, 1, 0))
 
 
-def test_grid_from_extent(grid):
-    actual = GridDefinition.from_extent(
-        xmin=0, ymin=0, xmax=4, ymax=4, cell_width=1, cell_height=1, crs=None
-    )
-    assert actual == grid
-
-
-def test_grid_from_raster():
-    fname = os.path.join(
-        os.path.dirname(__file__),
-        "integration",
-        "range.tif",
-    )
-    actual = GridDefinition.from_raster(fname)
-    expected = GridDefinition(
-        crs=CRS.from_epsg(4326),
-        width=23,
-        height=14,
-        transform=(
-            0.008333333347826087,
-            0.0,
-            -1.341666667,
-            0.0,
-            -0.008333333285714315,
-            51.808333333,
-        ),
-    )
-    assert actual == expected
-
-
-def test_grid_from_zarr_reads_cf_crs():
-    fname = os.path.join(
-        os.path.dirname(__file__),
-        "integration",
-        "climatology-hd35-annual-mean.zarr",
-    )
-
-    grid = GridDefinition.from_raster(fname)
-
-    assert grid.crs == CRS.from_epsg(4326)
-
-
-def test_grid_from_dataarray(sample_dataarray):
-    data_array, transform = sample_dataarray
-    grid = GridDefinition.from_xarray(data_array)
-
-    assert grid.width == data_array.sizes[data_array.rio.x_dim]
-    assert grid.height == data_array.sizes[data_array.rio.y_dim]
-    assert tuple(transform)[:6] == grid.transform
-    assert grid.crs == CRS.from_epsg(4326)
-
-
 class TestSnailIntersections:
     def test_split_linestrings(self, grid, linestrings, linestrings_split):
         actual = split_linestrings(linestrings, grid)
@@ -227,7 +167,7 @@ class TestSnailIntersections:
         assert_array_equal(actual["col1"].values, expected["col1"].values)
 
     def test_split_polygons_experimental(self, grid, polygon, polygon_split):
-        actual = sort_polygons(split_polygons_experimental(polygon, grid))
+        actual = sort_polygons(split_polygons(polygon, grid))
         expected = sort_polygons(polygon_split)
 
         assert len(actual) == len(expected)
@@ -246,7 +186,7 @@ class TestSnailIntersections:
         assert len(mixed) == len(typed)
         for actual, expected in zip(mixed.geometry, typed.geometry):
             assert actual.equals_exact(expected, 1e-12)
-        assert_array_equal(mixed["split"].values, typed["split"].values)
+        assert_array_equal(mixed["split_id"].values, typed["split_id"].values)
         assert_array_equal(mixed["col1"].values, typed["col1"].values)
 
     def test_split_geometries_carries_attributes_across_types(self, grid):
@@ -270,7 +210,7 @@ class TestSnailIntersections:
         assert counts["line"] == 4
         assert counts["area"] == 9
         for name, group in splits.groupby("name"):
-            assert sorted(group["split"]) == list(range(len(group))), name
+            assert sorted(group["split_id"]) == list(range(len(group))), name
         assert list(splits[splits.name == "area"].geometry.geom_type) == (
             ["Polygon"] * 9
         )
@@ -293,74 +233,16 @@ class TestSnailIntersections:
         ]
         assert splits[splits.name == "nothing"].geometry.iloc[0].is_empty
 
-    def test_split_polygons_experimental_with_hole(self, grid):
+    def test_split_polygons_with_hole(self, grid):
         polygon_with_hole = Polygon(
             [(0.5, 0.5), (2.5, 0.5), (2.5, 2.5), (0.5, 2.5)],
             [[(1.25, 1.25), (1.75, 1.25), (1.75, 1.75), (1.25, 1.75)]],
         )
         gdf = gpd.GeoDataFrame({"col1": ["name1"], "geometry": [polygon_with_hole]})
-        expected = sort_polygons(split_polygons(gdf.copy(), grid))
-        actual = sort_polygons(split_polygons_experimental(gdf.copy(), grid))
+        actual = split_polygons(gdf.copy(), grid)
 
         assert len(actual) == 9
         assert actual.geometry.area.sum() == pytest.approx(polygon_with_hole.area)
-        assert len(actual) == len(expected)
-        for i in range(len(actual)):
-            assert actual.iloc[i, 1].equals(expected.iloc[i, 1])
-
-
-def _make_sample_splits():
-    return pd.DataFrame(
-        {
-            "index_i": [0, 1, 2, -1],
-            "index_j": [0, 0, 1, -1],
-        }
-    )
-
-
-def _expected_series(index):
-    return pd.Series(
-        [100.0, 101.0, 202.0, np.nan],
-        index=index,
-        dtype=float,
-    )
-
-
-def test_get_raster_values_for_splits_numpy_handles_invalid_indices():
-    splits = _make_sample_splits()
-    raster = np.array([[100, 101, 102], [200, 201, 202]], dtype=float)
-    result = get_raster_values_for_splits(splits, raster)
-    assert_series_equal(result, _expected_series(splits.index), check_dtype=False)
-
-
-def test_get_raster_values_preserves_dtype_when_all_indices_are_valid():
-    splits = pd.DataFrame({"index_i": [0, 1], "index_j": [0, 0]})
-    raster = np.array([[5, 6]], dtype=np.uint8)
-    result = get_raster_values_for_splits(splits, raster)
-    assert result.dtype == raster.dtype
-    assert_array_equal(result, [5, 6])
-
-
-def test_get_raster_values_for_splits_supports_xarray():
-    xr = pytest.importorskip("xarray")
-    splits = _make_sample_splits()
-    raster = xr.DataArray(
-        np.array([[100, 101, 102], [200, 201, 202]], dtype=float),
-        dims=("y", "x"),
-    )
-    result = get_raster_values_for_splits(splits, raster)
-    assert_series_equal(result, _expected_series(splits.index), check_dtype=False)
-
-
-def test_get_raster_values_for_splits_supports_dask():
-    da = pytest.importorskip("dask.array")
-    splits = _make_sample_splits()
-    raster = da.from_array(
-        np.array([[100, 101, 102], [200, 201, 202]], dtype=float),
-        chunks=(1, 2),
-    )
-    result = get_raster_values_for_splits(splits, raster)
-    assert_series_equal(result, _expected_series(splits.index), check_dtype=False)
 
 
 def test_split_linestrings_outside_grid_returns_geometry(grid):
@@ -371,10 +253,9 @@ def test_split_linestrings_outside_grid_returns_geometry(grid):
     splits = split_linestrings(outside, grid, bounded=True)
     assert len(splits) == 1
     assert splits.geometry.iloc[0].equals(outside.geometry.iloc[0])
-    with_indices = apply_indices(splits, grid)
-    assert (with_indices["index_i"] == -1).all()
-    assert (with_indices["index_j"] == -1).all()
 
+    assert (splits["cell_i"] == -1).all()
+    assert (splits["cell_j"] == -1).all()
     # default behaviour would split even outside grid bounds
     splits = split_linestrings(outside, grid, bounded=False)
     assert len(splits) > 1
@@ -392,11 +273,10 @@ def test_split_linestrings_partial_overlap(grid):
         [(1.0, 0.5), (1.5, 0.5)],
     ]
     assert coords == expected_coords
-    with_indices = apply_indices(splits, grid)
     assert list(
         zip(
-            with_indices["index_i"].to_list(),
-            with_indices["index_j"].to_list(),
+            splits["cell_i"].to_list(),
+            splits["cell_j"].to_list(),
         )
     ) == [(-1, -1), (0, 0), (1, 0)]
 
@@ -427,11 +307,10 @@ def test_split_linestrings_partial_overlap_reversed(grid):
         [(0.0, 0.5), (-2.0, 0.5)],
     ]
     assert coords == expected_coords
-    with_indices = apply_indices(splits, grid)
     assert list(
         zip(
-            with_indices["index_i"].to_list(),
-            with_indices["index_j"].to_list(),
+            splits["cell_i"].to_list(),
+            splits["cell_j"].to_list(),
         )
     ) == [(1, 0), (0, 0), (-1, -1)]
 
@@ -495,32 +374,6 @@ def test_split_linestrings_bounded_on_non_square_grid():
     ]
 
 
-def test_box_geom_bounds():
-    """Values take from tests/integration/range.tif"""
-    grid = GridDefinition(
-        crs=CRS.from_epsg(4326),
-        width=23,
-        height=14,
-        transform=(
-            0.008333333347826087,
-            0.0,
-            -1.341666667,
-            0.0,
-            -0.008333333285714315,
-            51.808333333,
-        ),
-    )
-    box_geoms = generate_grid_boxes(grid)
-    minb = box_geoms.bounds.min()
-    maxb = box_geoms.bounds.max()
-
-    atol = 1e-4
-    assert abs(minb.minx - -1.3416667) < atol
-    assert abs(minb.miny - 51.6916667) < atol
-    assert abs(maxb.maxx - -1.1500000) < atol
-    assert abs(maxb.maxy - 51.8083333) < atol
-
-
 def sort_polygons(df):
     iterations = 6  # all coords must be <= (2**p - 1) ; 2**6 - 1 == 63
     ndimensions = 2
@@ -542,8 +395,8 @@ def test_aggregate_values_to_grid_sum():
     )
     splits = gpd.GeoDataFrame(
         {
-            "index_i": [0, 0, 2, 1, -1],
-            "index_j": [0, 0, 1, 1, 0],
+            "cell_i_0": [0, 0, 2, 1, -1],
+            "cell_j_0": [0, 0, 1, 1, 0],
             "length_km": [1.0, 2.0, 4.1, 0.0, 99.0],
         },
         geometry=[Point(0, 0)] * 5,
@@ -568,6 +421,17 @@ def test_aggregate_values_to_grid_sum():
     aggregated = aggregate_values_to_grid(splits, "length_km", grid, dtype="int")
     expected = np.array([[3, 0, 0], [0, 0, 4]], dtype="int64")
     assert_array_equal(aggregated, expected)
+
+
+def test_aggregate_values_to_grid_of_split_pieces():
+    grid = GridDefinition.from_extent(0, 0, 2, 1, 1, 1, "EPSG:3857")
+    lines = gpd.GeoDataFrame(
+        geometry=[LineString([(0.5, 0.5), (1.5, 0.5)])], crs=grid.crs
+    )
+    pieces = snail.split(lines, grid)
+    pieces["length"] = pieces.length
+    aggregated = aggregate_values_to_grid(pieces, "length", grid)
+    assert_array_equal(aggregated, [[0.5, 0.5]])
 
 
 def test_core_split_linestring_zero_length_on_corner():
@@ -616,7 +480,7 @@ def _random_test_polygons(seed, count):
         (0.5, 0, -1, 0, -0.5, 11),  # offset, fractional cell size
     ],
 )
-def test_split_polygons_experimental_random(transform):
+def test_split_polygons_random(transform):
     """Splitting must conserve area and yield valid pieces, each within a
     single cell, however the polygon falls on the grid"""
     grid = GridDefinition(crs=None, width=40, height=40, transform=transform)
@@ -624,7 +488,7 @@ def test_split_polygons_experimental_random(transform):
 
     polygons = _random_test_polygons(seed=20220309, count=200)
     features = gpd.GeoDataFrame({"col1": range(len(polygons)), "geometry": polygons})
-    splits = split_polygons_experimental(features, grid)
+    splits = split_polygons(features, grid)
 
     assert splits.geometry.is_valid.all()
     assert (splits.geometry.geom_type == "Polygon").all()
@@ -642,7 +506,7 @@ def test_split_polygons_experimental_random(transform):
     assert ((bounds.maxy - bounds.miny) <= cell_height + 1e-9).all()
 
 
-def test_split_polygons_experimental_matches_cells():
+def test_split_polygons_matches_cells():
     """Each piece must be exactly what the polygon has in its own cell.
 
     Comparing cell by cell against a direct intersection with that cell's
@@ -653,7 +517,7 @@ def test_split_polygons_experimental_matches_cells():
 
     for polygon in _random_test_polygons(seed=99, count=40):
         features = gpd.GeoDataFrame({"col1": ["name1"], "geometry": [polygon]})
-        splits = split_polygons_experimental(features, grid)
+        splits = split_polygons(features, grid)
 
         # a piece lies within one cell, but its vertices may sit on that
         # cell's border, so the middle of its extent identifies the cell
@@ -675,6 +539,23 @@ def test_split_polygons_experimental_matches_cells():
                     f"for {polygon.wkt}"
                 )
         assert not by_cell, f"pieces outside the polygon's cells: {sorted(by_cell)}"
+
+
+def test_split_polygons_does_not_materialize_a_huge_grid():
+    grid = GridDefinition(
+        crs=None,
+        width=1_000_000_000,
+        height=1_000_000_000,
+        transform=(1, 0, 0, 0, 1, 0),
+    )
+    polygon = Polygon([(10.1, 10.1), (11.9, 10.1), (11.9, 11.9), (10.1, 11.9)])
+    features = gpd.GeoDataFrame({"name": ["small"], "geometry": [polygon]})
+
+    splits = split_polygons(features, grid)
+
+    assert len(splits) == 4
+    assert splits["name"].tolist() == ["small"] * 4
+    assert splits.geometry.area.sum() == pytest.approx(polygon.area)
 
 
 def test_split_linestrings_random():

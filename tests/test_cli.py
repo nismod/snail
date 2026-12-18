@@ -8,7 +8,31 @@ from shapely import from_wkt
 from shapely.geometry import LineString, Point, Polygon
 
 from snail.cli import _default_output_path, _expand_layers, snail
-from snail.overlay import _geom_kinds
+
+
+def _run_4x4_split(features_path, output_path):
+    snail(
+        [
+            "split",
+            "--features",
+            str(features_path),
+            "--output",
+            str(output_path),
+            "--transform",
+            "1",
+            "0",
+            "0",
+            "0",
+            "1",
+            "0",
+            "--width",
+            "4",
+            "--height",
+            "4",
+            "--batch-size",
+            "1",
+        ]
+    )
 
 
 def test_split_multiband_attributes_column_per_band(
@@ -86,7 +110,7 @@ def test_split_all_layers(tmp_path, two_band_raster, lines_over_raster):
 
     for layer in ("first", "second"):
         splits = gpd.read_file(output_path, layer=layer)
-        assert_array_equal(splits["two_band_band_1"].values, [0.0, 1.0, 22.0])
+        assert_array_equal(splits["two_band"].values, [0.0, 1.0, 22.0])
 
 
 def test_process_default_output_and_wildcard_layers(
@@ -156,31 +180,6 @@ def test_cli_without_command_prints_help(capsys):
     assert "usage: snail" in captured.out
 
 
-class TestGeomKinds:
-    """Report on geometry kinds within a layer"""
-
-    def test_multi_part_counts_as_its_single_part_kind(self):
-        """Multi/LineString is all of a kind"""
-        both = gpd.GeoSeries.from_wkt(
-            [
-                "LINESTRING (0.5 0.5, 1.5 1.5)",
-                "MULTILINESTRING ((2.5 2.5, 3.5 3.5))",
-            ]
-        )
-        assert _geom_kinds(gpd.GeoDataFrame(geometry=both)) == {"LineString"}
-
-    def test_different_kinds_are_counted_separately(self):
-        mixed = gpd.GeoSeries([Point(0.5, 0.5), LineString([(1.5, 1.5), (2.5, 2.5)])])
-        assert _geom_kinds(gpd.GeoDataFrame(geometry=mixed)) == {
-            "Point",
-            "LineString",
-        }
-
-    def test_nulls_are_ignored(self):
-        with_null = gpd.GeoSeries([LineString([(0.5, 0.5), (1.5, 1.5)]), None])
-        assert _geom_kinds(gpd.GeoDataFrame(geometry=with_null)) == {"LineString"}
-
-
 @pytest.fixture
 def mixed_features(tmp_path):
     """Example with all major kinds"""
@@ -198,32 +197,34 @@ def mixed_features(tmp_path):
     return path
 
 
-def run_split(features_path, output_path):
+def test_split_accepts_raster_memory_limit(
+    tmp_path, two_band_raster, lines_over_raster
+):
+    features_path = tmp_path / "lines.geojson"
+    output_path = tmp_path / "splits.gpkg"
+    lines_over_raster.to_file(features_path)
+
     snail(
         [
             "split",
             "--features",
             str(features_path),
-            "--transform",
-            "1",
-            "0",
-            "0",
-            "0",
-            "1",
-            "0",
-            "--width",
-            "4",
-            "--height",
-            "4",
             "--output",
             str(output_path),
+            "--raster",
+            str(two_band_raster),
+            "--attribute",
+            "--max-raster-memory-mb",
+            "1",
         ]
     )
+
+    assert "two_band_band_1" in gpd.read_file(output_path).columns
 
 
 def test_split_of_a_mixed_layer_keeps_every_feature(mixed_features, tmp_path):
     output = tmp_path / "split.gpkg"
-    run_split(mixed_features, output)
+    _run_4x4_split(mixed_features, output)
 
     splits = gpd.read_file(output)
     by_name = splits.groupby("name").size()
@@ -249,7 +250,7 @@ def test_split_of_a_single_kind_layer_is_unchanged(tmp_path):
     path = tmp_path / "lines.gpkg"
     features.to_file(path)
     output = tmp_path / "split.gpkg"
-    run_split(path, output)
+    _run_4x4_split(path, output)
 
     splits = gpd.read_file(output)
     assert set(splits.geometry.geom_type) == {"LineString"}
@@ -261,9 +262,40 @@ def test_split_of_a_geometry_collection_layer(geometry_collection_features, tmp_
     geometry_collection_features.to_file(path)
     output = tmp_path / "split.gpkg"
 
-    run_split(path, output)
+    _run_4x4_split(path, output)
 
     splits = gpd.read_file(output)
     assert len(splits) == 5
     assert list(splits.geometry.geom_type) == ["Point"] + ["LineString"] * 4
     assert set(splits.name) == {"collection"}
+
+
+@pytest.mark.parametrize(
+    "flags, option",
+    [
+        (["--experimental", "split"], "--experimental"),
+        (["split", "--lazy-rasters"], "--lazy-rasters"),
+    ],
+)
+def test_removed_flags_warn_and_are_ignored(tmp_path, flags, option):
+    path = tmp_path / "lines.gpkg"
+    gpd.GeoDataFrame(
+        geometry=[LineString([(0.5, 0.5), (2.5, 0.5)])], crs="EPSG:4326"
+    ).to_file(path)
+    output = tmp_path / "split.gpkg"
+    grid = [
+        "--transform",
+        "1",
+        "0",
+        "0",
+        "0",
+        "1",
+        "0",
+        "--width",
+        "4",
+        "--height",
+        "4",
+    ]
+    with pytest.warns(FutureWarning, match=option):
+        snail([*flags, "-f", str(path), "-o", str(output), *grid])
+    assert len(gpd.read_file(output)) == 3
