@@ -21,7 +21,6 @@ import geopandas
 import numpy
 import pyarrow
 
-from snail._deprecation import deprecated
 from snail.grid import GridDefinition
 from snail.io import (
     INDEX_PREFIX,
@@ -30,7 +29,7 @@ from snail.io import (
     index_columns,
     open_feature_batches,
 )
-from snail.rasters import normalise_rasters, raster_key
+from snail.rasters import normalise_rasters
 from snail.sampling import (
     DescribedRasters,
     RasterSampler,
@@ -311,70 +310,3 @@ def _nodata(raster):
         return None
     value = float(values[0])
     return numpy.dtype(raster.dtype).type(value) if numpy.isfinite(value) else value
-
-
-# -- Deprecated in 0.7 -------------------------------------------------------
-#
-# These keep 0.6's names for the cell index columns, unless given an
-# index_prefix: "index_i" and "index_j" from a single grid, or "i_{n}" and
-# "j_{n}" from several.
-
-_SINGLE_GRID_06_NAMES = {"cell_i_0": "index_i", "cell_j_0": "index_j"}
-
-
-def _single_grid_06_names(pieces, kwargs):
-    if "index_prefix" in kwargs:
-        return pieces
-    return pieces.rename(columns=_SINGLE_GRID_06_NAMES)
-
-
-def overlay_raster(
-    features: geopandas.GeoDataFrame,
-    raster,
-    bands: list[int] | None = None,
-    column: str | None = None,
-    experimental: bool = False,
-    lazy: bool = False,
-    **kwargs,
-) -> geopandas.GeoDataFrame:
-    """Deprecated: use :func:`overlay` with ``{column: raster}``
-
-    As in 0.6, the cell is in columns "index_i" and "index_j".
-    ``experimental`` and ``lazy`` are ignored.
-    """
-    deprecated("snail.overlay_raster", "snail.overlay(features, {key: raster})")
-    key = raster_key(raster) if column is None else column
-    pieces = overlay(features, {key: raster}, bands=bands, **kwargs)
-    return _single_grid_06_names(pieces, kwargs)
-
-
-def overlay_rasters(
-    features: geopandas.GeoDataFrame,
-    rasters,
-    experimental: bool = False,
-    lazy: bool = False,
-    **kwargs,
-) -> geopandas.GeoDataFrame:
-    """Deprecated: use :func:`overlay`
-
-    As in 0.6, the cells are in columns "i_{n}" and "j_{n}".
-    ``experimental`` and ``lazy`` are ignored.
-    """
-    deprecated("snail.overlay_rasters", "snail.overlay")
-    kwargs.setdefault("index_prefix", "")
-    return overlay(features, rasters, **kwargs)
-
-
-def split_features(
-    features: geopandas.GeoDataFrame,
-    grid: GridDefinition,
-    experimental: bool = False,
-    **kwargs,
-) -> geopandas.GeoDataFrame:
-    """Deprecated: use :func:`split`
-
-    As in 0.6, the cell is in columns "index_i" and "index_j".
-    ``experimental`` is ignored.
-    """
-    deprecated("snail.split_features", "snail.split")
-    return _single_grid_06_names(split(features, grid, **kwargs), kwargs)

@@ -12,13 +12,11 @@ from shapely import box
 from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.polygon import LinearRing, orient
 from snail.core.intersections import split_linestring as core_split_linestring
+from snail.core.intersections import split_linestrings as core_split_linestrings
 
 import snail
 from snail.grid import GridDefinition
-from snail.intersection import _split_geometries as split_geometries
-from snail.intersection import _split_linestrings as split_linestrings
-from snail.intersection import _split_polygons as split_polygons
-from snail.intersection import aggregate_values_to_grid
+from snail.intersection import aggregate_values_to_grid, read_split_stream, to_geoarrow
 
 
 @pytest.fixture
@@ -139,7 +137,7 @@ def grid():
 
 class TestSnailIntersections:
     def test_split_linestrings(self, grid, linestrings, linestrings_split):
-        actual = split_linestrings(linestrings, grid)
+        actual = snail.split(linestrings, grid)
         expected_gdf = linestrings_split
 
         # Assertions
@@ -157,20 +155,9 @@ class TestSnailIntersections:
         assert_array_equal(actual["col1"].values, expected_gdf["col1"].values)
 
     def test_split_polygons(self, grid, polygon, polygon_split):
-        actual = sort_polygons(split_polygons(polygon, grid))
+        actual = sort_polygons(snail.split(polygon, grid))
         expected = sort_polygons(polygon_split)
 
-        for i in range(len(actual)):
-            actual_geom = actual.iloc[i, 1]
-            expected_geom = expected.iloc[i, 1]
-            assert actual_geom.equals(expected_geom)
-        assert_array_equal(actual["col1"].values, expected["col1"].values)
-
-    def test_split_polygons_experimental(self, grid, polygon, polygon_split):
-        actual = sort_polygons(split_polygons(polygon, grid))
-        expected = sort_polygons(polygon_split)
-
-        assert len(actual) == len(expected)
         for i in range(len(actual)):
             actual_geom = actual.iloc[i, 1]
             expected_geom = expected.iloc[i, 1]
@@ -180,14 +167,20 @@ class TestSnailIntersections:
     def test_split_geometries_matches_the_typed_splits(self, grid, linestrings):
         """A layer of one type must split the same way through either
         entry point - the typed ones are cheaper, not different"""
-        typed = split_linestrings(linestrings, grid)
-        mixed = split_geometries(linestrings, grid)
+        geometry, parents = read_split_stream(
+            core_split_linestrings(
+                to_geoarrow(linestrings.geometry),
+                nrows=grid.height,
+                ncols=grid.width,
+                transform=grid.transform,
+            )
+        )
+        mixed = snail.split(linestrings, grid)
 
-        assert len(mixed) == len(typed)
-        for actual, expected in zip(mixed.geometry, typed.geometry):
+        assert len(mixed) == len(geometry)
+        for actual, expected in zip(mixed.geometry, geometry):
             assert actual.equals_exact(expected, 1e-12)
-        assert_array_equal(mixed["split_id"].values, typed["split_id"].values)
-        assert_array_equal(mixed["col1"].values, typed["col1"].values)
+        assert_array_equal(mixed["col1"].values, linestrings["col1"].values[parents])
 
     def test_split_geometries_carries_attributes_across_types(self, grid):
         """Every piece keeps its feature's attributes, whatever the feature
@@ -201,7 +194,7 @@ class TestSnailIntersections:
             ],
         )
 
-        splits = split_geometries(features, grid)
+        splits = snail.split(features, grid)
 
         counts = splits.groupby("name").size()
         # a point is not split; the line crosses x = 1, 2 and 3; the polygon
@@ -226,7 +219,7 @@ class TestSnailIntersections:
             ],
         )
 
-        splits = split_geometries(features, grid)
+        splits = snail.split(features, grid)
 
         assert list(splits[splits.name == "nothing"].geometry.geom_type) == [
             "GeometryCollection"
@@ -239,7 +232,7 @@ class TestSnailIntersections:
             [[(1.25, 1.25), (1.75, 1.25), (1.75, 1.75), (1.25, 1.75)]],
         )
         gdf = gpd.GeoDataFrame({"col1": ["name1"], "geometry": [polygon_with_hole]})
-        actual = split_polygons(gdf.copy(), grid)
+        actual = snail.split(gdf.copy(), grid)
 
         assert len(actual) == 9
         assert actual.geometry.area.sum() == pytest.approx(polygon_with_hole.area)
@@ -250,14 +243,14 @@ def test_split_linestrings_outside_grid_returns_geometry(grid):
         {"id": [1]}, geometry=[LineString([(5.0, 0.5), (16.0, 1.5)])]
     )
     # must pass bounded=True for non-splitting behaviour
-    splits = split_linestrings(outside, grid, bounded=True)
+    splits = snail.split(outside, grid, bounded=True)
     assert len(splits) == 1
     assert splits.geometry.iloc[0].equals(outside.geometry.iloc[0])
 
-    assert (splits["cell_i"] == -1).all()
-    assert (splits["cell_j"] == -1).all()
+    assert (splits["cell_i_0"] == -1).all()
+    assert (splits["cell_j_0"] == -1).all()
     # default behaviour would split even outside grid bounds
-    splits = split_linestrings(outside, grid, bounded=False)
+    splits = snail.split(outside, grid, bounded=False)
     assert len(splits) > 1
 
 
@@ -265,7 +258,7 @@ def test_split_linestrings_partial_overlap(grid):
     line = gpd.GeoDataFrame(
         {"id": [1]}, geometry=[LineString([(-2.0, 0.5), (1.5, 0.5)])]
     )
-    splits = split_linestrings(line, grid, bounded=True)
+    splits = snail.split(line, grid, bounded=True)
     coords = [list(geom.coords) for geom in splits.geometry]
     expected_coords = [
         [(-2.0, 0.5), (0.0, 0.5)],
@@ -275,13 +268,13 @@ def test_split_linestrings_partial_overlap(grid):
     assert coords == expected_coords
     assert list(
         zip(
-            splits["cell_i"].to_list(),
-            splits["cell_j"].to_list(),
+            splits["cell_i_0"].to_list(),
+            splits["cell_j_0"].to_list(),
         )
     ) == [(-1, -1), (0, 0), (1, 0)]
 
     # default behaviour would split even outside grid bounds
-    splits = split_linestrings(line, grid, bounded=False)
+    splits = snail.split(line, grid, bounded=False)
     coords = [list(geom.coords) for geom in splits.geometry]
     expected_coords = [
         [(-2.0, 0.5), (-1.0, 0.5)],
@@ -299,7 +292,7 @@ def test_split_linestrings_partial_overlap_reversed(grid):
     line = gpd.GeoDataFrame(
         {"id": [1]}, geometry=[LineString([(1.5, 0.5), (-2.0, 0.5)])]
     )
-    splits = split_linestrings(line, grid, bounded=True)
+    splits = snail.split(line, grid, bounded=True)
     coords = [list(geom.coords) for geom in splits.geometry]
     expected_coords = [
         [(1.5, 0.5), (1.0, 0.5)],
@@ -309,8 +302,8 @@ def test_split_linestrings_partial_overlap_reversed(grid):
     assert coords == expected_coords
     assert list(
         zip(
-            splits["cell_i"].to_list(),
-            splits["cell_j"].to_list(),
+            splits["cell_i_0"].to_list(),
+            splits["cell_j_0"].to_list(),
         )
     ) == [(1, 0), (0, 0), (-1, -1)]
 
@@ -322,7 +315,7 @@ def test_split_linestrings_collinear_with_grid_edge(grid):
     line = gpd.GeoDataFrame(
         {"id": [1]}, geometry=[LineString([(0.0, -12.0), (0.0, 7.0)])]
     )
-    splits = split_linestrings(line, grid, bounded=True)
+    splits = snail.split(line, grid, bounded=True)
     coords = [list(geom.coords) for geom in splits.geometry]
     expected_coords = [
         [(0.0, -12.0), (0.0, 0.0)],
@@ -347,7 +340,7 @@ def test_split_linestrings_bounded_on_non_square_grid():
     along_x = gpd.GeoDataFrame(
         {"id": [1]}, geometry=[LineString([(-2.0, 0.5), (7.5, 0.5)])]
     )
-    splits = split_linestrings(along_x, grid, bounded=True)
+    splits = snail.split(along_x, grid, bounded=True)
     assert [list(geom.coords) for geom in splits.geometry] == [
         [(-2.0, 0.5), (0.0, 0.5)],
         [(0.0, 0.5), (1.0, 0.5)],
@@ -365,7 +358,7 @@ def test_split_linestrings_bounded_on_non_square_grid():
     along_y = gpd.GeoDataFrame(
         {"id": [1]}, geometry=[LineString([(0.5, -2.0), (0.5, 7.5)])]
     )
-    splits = split_linestrings(along_y, grid, bounded=True)
+    splits = snail.split(along_y, grid, bounded=True)
     assert [list(geom.coords) for geom in splits.geometry] == [
         [(0.5, -2.0), (0.5, 0.0)],
         [(0.5, 0.0), (0.5, 1.0)],
@@ -488,7 +481,7 @@ def test_split_polygons_random(transform):
 
     polygons = _random_test_polygons(seed=20220309, count=200)
     features = gpd.GeoDataFrame({"col1": range(len(polygons)), "geometry": polygons})
-    splits = split_polygons(features, grid)
+    splits = snail.split(features, grid)
 
     assert splits.geometry.is_valid.all()
     assert (splits.geometry.geom_type == "Polygon").all()
@@ -517,7 +510,7 @@ def test_split_polygons_matches_cells():
 
     for polygon in _random_test_polygons(seed=99, count=40):
         features = gpd.GeoDataFrame({"col1": ["name1"], "geometry": [polygon]})
-        splits = split_polygons(features, grid)
+        splits = snail.split(features, grid)
 
         # a piece lies within one cell, but its vertices may sit on that
         # cell's border, so the middle of its extent identifies the cell
@@ -551,7 +544,7 @@ def test_split_polygons_does_not_materialize_a_huge_grid():
     polygon = Polygon([(10.1, 10.1), (11.9, 10.1), (11.9, 11.9), (10.1, 11.9)])
     features = gpd.GeoDataFrame({"name": ["small"], "geometry": [polygon]})
 
-    splits = split_polygons(features, grid)
+    splits = snail.split(features, grid)
 
     assert len(splits) == 4
     assert splits["name"].tolist() == ["small"] * 4
@@ -575,7 +568,7 @@ def test_split_linestrings_random():
         lines.append(LineString(points))
 
     features = gpd.GeoDataFrame({"col1": range(len(lines)), "geometry": lines})
-    splits = split_linestrings(features, grid)
+    splits = snail.split(features, grid)
 
     assert (splits.geometry.length > 0).all()
     lengths = splits.geometry.length.groupby(splits["col1"]).sum()

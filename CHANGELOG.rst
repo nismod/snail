@@ -53,8 +53,7 @@ Added
 - ``bounded=True`` in :func:`snail.split <snail.operations.split>` cuts lines only
   within a grid's extent.
 - :mod:`snail.operations` holds :func:`~snail.operations.split` and
-  :func:`~snail.operations.overlay`, and the deprecated functions that were in
-  ``snail.overlay``.
+  :func:`~snail.operations.overlay`.
 - Helper modules :mod:`snail.grid` (:class:`~snail.grid.GridDefinition`),
   :mod:`snail.rasters` (tables of rasters) and :mod:`snail.tensors` (raster
   value columns in Arrow).
@@ -81,20 +80,15 @@ These change results, compared with 0.6:
 - A piece's cell comes from the splitter, not the midpoint of its bounding box,
   so a piece lying exactly on a grid line may get a different cell.
 - GeoParquet covering columns, such as ``bbox``, are dropped from the splits.
-- ``GridDefinition`` moved to :mod:`snail.grid`. It can still be imported from
-  :mod:`snail.intersection`.
 - :func:`snail.intersection.aggregate_values_to_grid` reads cell indices from
   ``cell_i_0`` and ``cell_j_0`` by default now; :func:`snail.split
   <snail.operations.split>` used to name them ``index_i`` and ``index_j``.
 
-Deprecated
-~~~~~~~~~~
-
-These warn with a ``FutureWarning``, and will be removed in 0.8:
+Removed
+~~~~~~~
 
 - ``snail.overlay_raster``, ``snail.overlay_rasters`` and
   ``snail.split_features``: use :func:`snail.overlay <snail.operations.overlay>` and :func:`snail.split <snail.operations.split>`.
-  They still return 0.6's column names.
 - In :mod:`snail.intersection`: ``split_linestrings``, ``split_polygons``,
   ``split_polygons_experimental``, ``split_points``, ``split_geometries``,
   ``split_features_for_rasters``, ``prepare_linestrings``,
@@ -109,23 +103,16 @@ These warn with a ``FutureWarning``, and will be removed in 0.8:
   :meth:`GridDefinition.from_raster <snail.grid.GridDefinition.from_raster>`.
 - ``snail.core.get_cell_indices``: use :func:`snail.split <snail.operations.split>`.
 - The ``snail.overlay`` module: import from :mod:`snail.operations`.
-  Importing it makes ``snail.overlay`` refer to the module, which can still be
-  called as the function.
-- ``snail split`` and ``snail process`` options ``-x/--experimental`` and
-  ``--lazy-rasters``, which have no effect: there is one splitter, and rasters
-  are always read in windows.
-
-Removed
-~~~~~~~
-
+- CLI options ``-x/--experimental`` and ``--lazy-rasters``. There is one
+  splitter, and rasters are always read in windows.
+- ``snail.intersection.GridDefinition``: import
+  :class:`snail.grid.GridDefinition` instead.
 - ``calculate_direct_damages`` and ``DirectDamageResult`` at the package and
   ``snail.damages`` module levels. Build an exposure dataset with
   ``intensity``, ``quantity`` and ``asset_id`` and call
   :func:`snail.damages.sample_direct_damages` once. Use
   :func:`snail.damages.sum_by_asset` or sum over ``split`` to aggregate samples,
   then call :func:`snail.damages.summarise_samples` for quantiles.
-- The ``experimental`` and ``lazy`` arguments are ignored: there is one
-  splitter, and rasters are always read in windows.
 - ``snail.overlay.parse_bands`` moved to :func:`snail.rasters.parse_bands`.
 - ``snail.intersection.get_cell_indices``, a re-export of the C++ function: use
   :func:`snail.split <snail.operations.split>`.

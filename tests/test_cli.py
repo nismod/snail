@@ -274,28 +274,18 @@ def test_split_of_a_geometry_collection_layer(geometry_collection_features, tmp_
     "flags, option",
     [
         (["--experimental", "split"], "--experimental"),
+        (["-x", "process"], "-x"),
         (["split", "--lazy-rasters"], "--lazy-rasters"),
+        (["process", "--lazy-rasters"], "--lazy-rasters"),
     ],
 )
-def test_removed_flags_warn_and_are_ignored(tmp_path, flags, option):
-    path = tmp_path / "lines.gpkg"
-    gpd.GeoDataFrame(
-        geometry=[LineString([(0.5, 0.5), (2.5, 0.5)])], crs="EPSG:4326"
-    ).to_file(path)
-    output = tmp_path / "split.gpkg"
-    grid = [
-        "--transform",
-        "1",
-        "0",
-        "0",
-        "0",
-        "1",
-        "0",
-        "--width",
-        "4",
-        "--height",
-        "4",
-    ]
-    with pytest.warns(FutureWarning, match=option):
-        snail([*flags, "-f", str(path), "-o", str(output), *grid])
-    assert len(gpd.read_file(output)) == 3
+def test_cli_rejects_removed_flags(flags, option, capsys):
+    required = (
+        ["-f", "features.gpkg", "-o", "splits.gpkg"]
+        if "split" in flags
+        else ["--features", "features.csv", "--rasters", "rasters.csv"]
+    )
+    with pytest.raises(SystemExit) as exit_info:
+        snail([*flags, *required])
+    assert exit_info.value.code == 2
+    assert f"unrecognized arguments: {option}" in capsys.readouterr().err

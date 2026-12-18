@@ -2,12 +2,10 @@ import argparse
 import logging
 import os
 import sys
-import warnings
 from pathlib import Path
 
 import pandas
 
-from snail._deprecation import REMOVED_IN
 from snail.grid import GridDefinition
 from snail.io import (
     arrow_crs,
@@ -42,11 +40,6 @@ def _add_paired_arguments(parser):
     )
 
 
-def _add_lazy_rasters_argument(parser):
-    # accepted and ignored until 0.8: rasters are always read in windows
-    parser.add_argument("--lazy-rasters", action="store_true", help=argparse.SUPPRESS)
-
-
 def _check_paired_output(output):
     """Exit unless paired output can be written next to ``output``"""
     if not is_parquet(output):
@@ -78,10 +71,6 @@ def snail(args=None):
     """snail command"""
     parser = argparse.ArgumentParser(prog="snail")
     parser.add_argument("--verbose", "-v", action="count", default=0)
-    # accepted and ignored until 0.8: there is one splitter
-    parser.add_argument(
-        "-x", "--experimental", action="store_true", help=argparse.SUPPRESS
-    )
     subparsers = parser.add_subparsers(help="Run a command")
 
     parser_split = subparsers.add_parser(
@@ -197,7 +186,6 @@ def snail(args=None):
         "--output holding the split features (requires --attribute)",
     )
     _add_paired_arguments(parser_split)
-    _add_lazy_rasters_argument(parser_split)
     parser_split.set_defaults(func=split)
 
     parser_process = subparsers.add_parser(
@@ -249,22 +237,9 @@ def snail(args=None):
         "output, named as the output with a '.zarr' extension",
     )
     _add_paired_arguments(parser_process)
-    _add_lazy_rasters_argument(parser_process)
     parser_process.set_defaults(func=process)
 
     args = parser.parse_args(args)
-    for option, given in [
-        ("-x/--experimental", args.experimental),
-        ("--lazy-rasters", getattr(args, "lazy_rasters", False)),
-    ]:
-        if given:
-            warnings.warn(
-                f"{option} is deprecated, has no effect, and will be removed in "
-                f"snail {REMOVED_IN}",
-                FutureWarning,
-                stacklevel=2,
-            )
-
     # Enable logging
     if args.verbose > 2:
         level = logging.DEBUG

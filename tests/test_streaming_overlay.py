@@ -290,25 +290,6 @@ def test_split_drops_null_geometries():
 # -- 0.6 functions, deprecated -------------------------------------------------
 
 
-def test_overlay_raster_warns_and_keeps_its_columns(two_band_raster, lines_over_raster):
-    with pytest.warns(FutureWarning, match="snail.overlay_raster is deprecated"):
-        pieces = snail.overlay_raster(
-            lines_over_raster, two_band_raster, bands=[1], column="sampled"
-        )
-    with pytest.warns(FutureWarning, match="snail.overlay_rasters"):
-        both = snail.overlay_rasters(lines_over_raster, [two_band_raster])
-    with pytest.warns(FutureWarning, match="snail.split_features"):
-        split = snail.split_features(lines_over_raster, GRID)
-
-    # with 0.6's names for the cell columns
-    assert pieces["sampled"].tolist() == [0.0, 1.0, 22.0]
-    assert pieces["index_i"].tolist() == [0, 1, 2]
-    assert {"i_0", "j_0"} <= set(both.columns)
-    assert {"index_i", "index_j"} <= set(split.columns)
-    assert both["two_band_band_2"].tolist() == [100.0, 101.0, 122.0]
-    assert len(split) == 3
-
-
 def test_new_functions_do_not_warn(two_band_raster, lines_over_raster):
     with warnings.catch_warnings():
         warnings.simplefilter("error", FutureWarning)

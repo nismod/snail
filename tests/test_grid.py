@@ -3,7 +3,6 @@ import os
 import pytest
 from rasterio.crs import CRS
 
-import snail.intersection
 from snail.grid import GridDefinition
 
 GEOZARR = {
@@ -12,11 +11,6 @@ GEOZARR = {
     "spatial:transform": [1, 0, 0, 0, -1, 3],
     "proj:code": "EPSG:4326",
 }
-
-
-def test_grid_is_still_importable_from_intersection():
-    with pytest.warns(FutureWarning, match="snail.intersection.GridDefinition"):
-        assert snail.intersection.GridDefinition is GridDefinition
 
 
 def test_grid_from_extent():
