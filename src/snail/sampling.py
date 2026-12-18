@@ -419,6 +419,7 @@ class _RasterioSource:
     band_dtypes: list[numpy.dtype]
     block_shapes: list[tuple[int, int]]
     nodata: list[float | None]
+    attrs: dict
 
     windowed = True
 
@@ -457,6 +458,7 @@ class _RasterioSource:
             band_dtypes=[numpy.dtype(dataset.dtypes[p]) for p in selected],
             block_shapes=[tuple(dataset.block_shapes[p]) for p in selected],
             nodata=[nodatavals[p] for p in selected],
+            attrs=dataset.tags() if hasattr(dataset, "tags") else {},
         )
 
     @property
@@ -587,6 +589,10 @@ class _ArraySource:
             nodata=_array_nodata(data),
             block_shape=_array_block_shape(data, y_dim, x_dim),
         )
+
+    @property
+    def attrs(self) -> dict:
+        return self.data.attrs
 
     @property
     def pooled(self) -> bool:

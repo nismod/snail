@@ -198,10 +198,38 @@ def test_boolean_values_distinguish_false_from_missing(tmp_path, assets):
 
 def test_paired_writer_requires_arrow_input(tmp_path, assets):
     path, store = tmp_path / "pieces.parquet", tmp_path / "values.zarr"
-    with pytest.raises(TypeError, match="Pass Arrow features to snail.overlay"):
+    with pytest.raises(TypeError, match=r"features\.to_arrow\(\)"):
         write_split_dataset(snail.overlay(assets, _cube()), path, store)
     assert not path.exists()
     assert not store.exists()
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "str",
+        pytest.param(
+            "T",
+            marks=pytest.mark.skipif(
+                not hasattr(np.dtypes, "StringDType"), reason="requires NumPy 2"
+            ),
+        ),
+    ],
+)
+def test_paired_writer_preserves_variable_attrs_and_string_coordinates(
+    tmp_path, assets, dtype
+):
+    cube = _cube().assign_coords(epoch=np.array(["baseline", "future"], dtype=dtype))
+    cube = cube.assign_attrs(
+        units="m", valid_range=np.array([0, 100]), description="depth"
+    )
+    source = snail.overlay(assets.to_arrow(), cube)
+    write_split_dataset(source, tmp_path / "pieces.parquet", tmp_path / "values.zarr")
+    _, values = read_split_dataset(tmp_path / "pieces.parquet")
+    assert values.epoch.values.tolist() == ["baseline", "future"]
+    assert values.depth.attrs["units"] == "m"
+    assert values.depth.attrs["valid_range"] == [0, 100]
+    assert values.depth.attrs["description"] == "depth"
 
 
 def test_paired_writer_rejects_overlapping_destinations(tmp_path, assets):

@@ -256,7 +256,12 @@ def _sample_stage(source, samplers, *, threads) -> pyarrow.RecordBatchReader:
     source = arrow_reader(source)
     values = {
         raster.key: value_field(
-            raster.key, raster.dtype, raster.dims, raster.coords, _nodata(raster)
+            raster.key,
+            raster.dtype,
+            raster.dims,
+            raster.coords,
+            _nodata(raster),
+            raster.attrs,
         )
         for sampler in samplers.values()
         for raster in sampler.sources

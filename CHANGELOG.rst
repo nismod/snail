@@ -20,6 +20,11 @@ Added
   grouped models, layer namespaces and optional NaN propagation.
 - :mod:`snail.measurement` measures geometry length and area, calculates
   each split's share of its asset, and checks conservation of split measures.
+  :func:`snail.measurement.whole_features` keeps each feature together for
+  streaming measurements, and partial asset measures can be summed across
+  batches for conservation checks.
+- Grouped damage models accept ``None`` for known non-vulnerable types.
+  Pass ``include_totals=False`` to omit cross-group damage totals.
 - :func:`snail.split <snail.operations.split>` and :func:`snail.overlay
   <snail.operations.overlay>` split features along grids, and attribute raster
   values, for any geometry type. Given a GeoDataFrame they return a
@@ -37,7 +42,8 @@ Added
 - :func:`snail.io.write_split_dataset` and :func:`~snail.io.read_split_dataset`
   write and read an overlay as a GeoParquet file of pieces paired with a Zarr
   store of their values. ``snail split`` and ``snail process`` write them with
-  ``-z``, ``--id-column`` and ``--coords``.
+  ``-z``, ``--id-column`` and ``--coords``. The writer preserves raster variable
+  attributes and string dimension labels.
 - :class:`snail.sampling.RasterSampler` and :func:`snail.sampling.sample_cells`
   read raster values at given cells.
 - ``snail split`` and ``snail process`` take ``--threads``,

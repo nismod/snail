@@ -51,11 +51,16 @@ absent. An asset split outside the grid and a scenario absent from the hazard
 cube represent different conditions. Apply the source coverage flag before
 computing damage summaries.
 
-For batch-by-batch measurement, regroup adjacent Arrow batches so each
-asset's pieces reach :func:`snail.measurement.measure_splits` together.
-:func:`snail.splitting.split_stream` can place parts of the same feature in
-successive batches. Keeping those parts together gives the measurement
-helper the full asset measure and piece count.
+For batch-by-batch measurement, pass the Arrow stream through
+:func:`snail.measurement.whole_features` so each asset's pieces reach
+:func:`snail.measurement.measure_splits` together. Call
+:func:`snail.measurement.asset_measures` on each measured batch and pass the
+concatenated series to :func:`snail.measurement.total_mismatches` to check
+conservation across the stream.
+
+Map known non-vulnerable asset types to ``None`` for zero damages. Unmapped
+types produce NaN. Pass ``include_totals=False`` when asset types use
+incompatible cost units.
 
 With a common seed, ``key_namespace`` identifies the same assets across
 hazard calls. ``systemic_key`` controls the shared curve-choice and systemic

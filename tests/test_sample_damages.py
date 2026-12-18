@@ -265,6 +265,61 @@ def test_summaries_keep_dry_rows_when_curve_has_damage_at_zero():
     assert (result.total_ead > 0).all()
 
 
+def test_missing_scenarios_do_not_send_dry_splits_to_the_sampler(monkeypatch):
+    intensity = numpy.zeros((1000, 2))
+    intensity[:10, 0] = 1
+    exposure = _exposure(intensity, ["a"] * 1000, numpy.ones(1000), [10, 100])
+    partial = exposure.copy(deep=True)
+    partial.intensity[0, 0] = numpy.nan
+    # The dry split contributes unknown cost only for the first event.
+    partial.intensity[10, 0] = numpy.nan
+    exposure = xarray.concat(
+        [exposure, partial, exposure.assign(intensity=exposure.intensity * numpy.nan)],
+        dim=xarray.IndexVariable("scenario", ["base", "partial", "missing"]),
+        data_vars=["intensity"],
+    ).chunk({"split": 20})
+    sample = sample_direct_damages
+
+    def track_sizes(active, *args, **kwargs):
+        assert active.sizes["split"] == 10
+        return sample(active, *args, **kwargs)
+
+    monkeypatch.setattr(snail.damages, "sample_direct_damages", track_sizes)
+    result = summarise_direct_damages(
+        exposure,
+        _model(),
+        n_samples=3,
+        seed=1,
+        nan="propagate",
+        keep_total_samples=True,
+    ).compute()
+    assert numpy.isnan(result.split_cost.sel(scenario="missing")).all()
+    assert numpy.isnan(result.total_samples.sel(scenario="missing")).all()
+    assert numpy.isnan(result.asset_cost.sel(scenario="partial").isel(event=0)).all()
+    assert (result.asset_cost.sel(scenario="partial").isel(event=1) == 0).all()
+    assert numpy.isnan(result.asset_ead.sel(scenario="partial")).all()
+
+
+def test_explicit_zero_group_and_optional_totals():
+    exposure = _exposure([[1], [numpy.nan], [2]], ["a", "b", "c"], [1, 1, 1], [100])
+    exposure["asset_type"] = ("split", ["wet", "zero", "unknown"])
+    kwargs = {
+        "models": {"wet": _model(), "zero": None},
+        "by": "asset_type",
+        "seed": 42,
+        "n_samples": 5,
+        "nan": "propagate",
+    }
+    samples = sample_direct_damages(exposure, **kwargs).compute()
+    assert (samples.damage_cost[1] == 0).all()
+    summary = summarise_direct_damages(
+        exposure, **kwargs, include_totals=False
+    ).compute()
+    assert (summary.group_cost.sel(model_group="zero") == 0).all()
+    assert numpy.isnan(summary.group_cost.sel(model_group="unknown")).all()
+    assert "total_cost" not in summary
+
+
 def test_returns_lazy_samples_with_documented_dimensions(exposure):
     model = _model(**FULL_UNCERTAINTY)
     lazy = sample_direct_damages(exposure, model, n_samples=500, seed=42)

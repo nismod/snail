@@ -1,8 +1,11 @@
 """Measure split geometries and compare them with their parent assets."""
 
+from collections.abc import Iterable, Iterator
+
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyarrow
 import shapely
 from pyproj import Geod
 
@@ -153,6 +156,52 @@ def asset_totals(features: gpd.GeoDataFrame, asset_id: str = "asset_id") -> pd.S
     return pd.Series(length + area, index=features[asset_id].to_numpy(), name="total")
 
 
+def whole_features(
+    batches: Iterable[pyarrow.RecordBatch], column: str = "asset_id"
+) -> Iterator[pyarrow.RecordBatch]:
+    """Regroup a split stream without dividing the pieces of a feature.
+
+    Pieces must be contiguous by feature and ``column`` must identify distinct
+    features. Only the unfinished trailing feature is held across batches.
+    A feature with many pieces can exceed the upstream batch size.
+    """
+    held = []
+    last_id = None
+    for batch in batches:
+        if not batch.num_rows:
+            continue
+        column_values = batch.column(column)
+        if column_values.null_count:
+            raise ValueError(f"{column!r} must not contain missing feature identifiers")
+        labels = column_values.to_numpy(zero_copy_only=False)
+        boundaries = np.flatnonzero(labels[:-1] != labels[1:]) + 1
+        start = 0
+        if held:
+            if labels[0] == last_id:
+                if not boundaries.size:
+                    held.append(batch)
+                    continue
+                start = int(boundaries[0])
+                held.append(batch.slice(0, start))
+            yield _join_pieces(held)
+        stop = int(boundaries[-1]) if boundaries.size else 0
+        if stop > start:
+            yield batch.slice(start, stop - start)
+        held = [batch.slice(stop)]
+        last_id = labels[-1]
+    if held:
+        yield _join_pieces(held)
+
+
+def _join_pieces(batches):
+    if len(batches) == 1:
+        return batches[0]
+    combined = pyarrow.Table.from_batches(batches).combine_chunks().to_batches()
+    if len(combined) != 1:
+        raise ValueError("This feature exceeds the size of an Arrow record batch")
+    return combined[0]
+
+
 def conservation_mismatches(
     expected: pd.Series,
     splits: pd.DataFrame,
@@ -180,6 +229,11 @@ def conservation_mismatches(
         ``rel_diff > rtol`` and positive expected total, worst first. Assets
         with no splits at all have actual total 0.
     """
+    return total_mismatches(expected, asset_measures(splits, asset_id), asset_id, rtol)
+
+
+def asset_measures(splits: pd.DataFrame, asset_id: str = "asset_id") -> pd.Series:
+    """Total length or area of each asset's measured splits in this batch."""
     if GEOM_KIND in splits.columns:
         kind = splits[GEOM_KIND]
         measure = np.where(
@@ -189,10 +243,26 @@ def conservation_mismatches(
         )
     else:
         measure = splits[LENGTH_M].to_numpy() + splits[AREA_M2].to_numpy()
+    return pd.Series(measure, index=splits[asset_id].to_numpy()).groupby(level=0).sum()
+
+
+def total_mismatches(
+    expected: pd.Series,
+    actual: pd.Series,
+    asset_id: str = "asset_id",
+    rtol: float = 1e-3,
+) -> pd.DataFrame:
+    """Compare parent measures against per-asset totals, summed across batches.
+
+    Concatenate the series returned by ``asset_measures`` for each batch to
+    obtain ``actual``. Assets with no pieces have actual total zero.
+    """
     actual = (
-        pd.Series(measure, index=splits[asset_id].to_numpy()).groupby(level=0).sum()
+        actual.groupby(level=0)
+        .sum()
+        .reindex(expected.index, fill_value=0.0)
+        .astype(float)
     )
-    actual = actual.reindex(expected.index, fill_value=0.0).astype(float)
     expected = expected.astype(float)
     positive = expected > 0
     rel_diff = (actual - expected).abs() / expected.where(positive)

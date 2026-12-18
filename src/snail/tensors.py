@@ -70,16 +70,23 @@ def _encode_labels(values) -> dict:
             "dtype": str(values.dtype),
             "values": numpy.datetime_as_string(values).tolist(),
         }
+    if values.dtype.kind == "T":
+        return {"dtype": "str", "values": values.tolist()}
     if values.dtype.kind in "OUS":
         return {"dtype": "str", "values": values.astype(str).tolist()}
     return {"dtype": str(values.dtype), "values": values.tolist()}
 
 
 def _decode_labels(encoded) -> numpy.ndarray:
-    return numpy.asarray(encoded["values"], dtype=encoded["dtype"])
+    dtype = encoded["dtype"]
+    if dtype.startswith("StringDType("):
+        dtype = "str"
+    return numpy.asarray(encoded["values"], dtype=dtype)
 
 
-def value_field(key: str, dtype, dims=(), coords=None, nodata=None) -> pyarrow.Field:
+def value_field(
+    key: str, dtype, dims=(), coords=None, nodata=None, attrs=None
+) -> pyarrow.Field:
     """The Arrow field of a raster's values: scalar, or a tensor of its dims
 
     The field metadata marks it as a value column, with the labels along
@@ -95,8 +102,35 @@ def value_field(key: str, dtype, dims=(), coords=None, nodata=None) -> pyarrow.F
         "coords": {dim: _encode_labels(v) for dim, v in coords.items()},
         "nodata": None if nodata is None else _json_number(nodata),
     }
+    if attrs:
+        encoded["attrs"] = _encode_attrs(attrs)
     metadata = {COORDS_METADATA: json.dumps(encoded).encode()}
     return pyarrow.field(key, value_type, nullable=True, metadata=metadata)
+
+
+def _encode_attrs(attrs):
+    """Keep raster attrs that can be stored as JSON, including NumPy values."""
+
+    def convert(value):
+        if isinstance(value, (numpy.ndarray, numpy.generic)):
+            return value.tolist()
+        raise TypeError(type(value).__name__)
+
+    encoded = {}
+    for name, value in attrs.items():
+        try:
+            encoded[name] = json.loads(
+                json.dumps(value, default=convert, allow_nan=False)
+            )
+        except (TypeError, ValueError):
+            continue
+    return encoded
+
+
+def field_attrs(field: pyarrow.Field) -> dict:
+    """Get the source raster attributes recorded in value field metadata."""
+    encoded = (field.metadata or {}).get(COORDS_METADATA)
+    return json.loads(encoded).get("attrs", {}) if encoded else {}
 
 
 def _json_number(value):

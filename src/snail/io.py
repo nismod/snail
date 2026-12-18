@@ -25,6 +25,7 @@ import zarr
 from snail._deprecation import deprecated
 from snail.grid import GridDefinition
 from snail.tensors import (
+    field_attrs,
     field_coords,
     field_nodata,
     flatten_tensors,
@@ -405,7 +406,8 @@ def write_split_dataset(
     (or else the type's minimum, or maximum for unsigned types), recorded as
     ``_FillValue``, which xarray reads as NaN. Boolean values are encoded as int8 (0 for false, 1 for
     true and -1 for missing), so xarray can distinguish all three. A raster's
-    scalar coordinates, such as the band a single band was selected from,
+    JSON-compatible source raster attributes are attached to each variable.
+    Scalar coordinates, such as the band a single band was selected from,
     are attributes of its variable. Rasters with a dimension of the same
     name must have the same labels along it.
 
@@ -420,7 +422,7 @@ def write_split_dataset(
     if isinstance(pieces, geopandas.GeoDataFrame):
         raise TypeError(
             "Expected an Arrow overlay stream or Table with raster value "
-            "metadata. Pass Arrow features to snail.overlay for paired output."
+            "metadata. Pass Arrow features to snail.overlay for paired output: call features.to_arrow() before overlay."
         )
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
@@ -531,7 +533,16 @@ def _write_split_dataset(
         else:
             dtype = numpy.dtype(field.type.to_pandas_dtype())
             shape = ()
-        attrs = {"coordinates": " ".join(labels)}
+        attrs = field_attrs(field)
+        # The paired writer owns coordinate links and missing-value encoding.
+        for reserved in (
+            "coordinates",
+            "_FillValue",
+            "missing_value",
+            "_ARRAY_DIMENSIONS",
+        ):
+            attrs.pop(reserved, None)
+        attrs["coordinates"] = " ".join(labels)
         if dtype.kind == "f":
             fill = numpy.nan
         elif dtype.kind == "b":
