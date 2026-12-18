@@ -7,6 +7,7 @@ Run from a development environment with snail and psutil installed:
     python scripts/benchmark_damages.py --ead-only --no-profile
     python scripts/benchmark_damages.py --no-profile --metrics /tmp/damages.json
     python scripts/benchmark_damages.py --workers 1
+    python scripts/benchmark_damages.py --assets 10000 --splits 1 --scenarios 1 --exposure-rate 0.02 --no-profile
 
 Data generation, imports and result checks are excluded from measurements.
 The first invocation measures wall time and RSS. A separate invocation reports
@@ -24,7 +25,7 @@ JSON. Memory sampling adds a small overhead even with --no-profile.
 
 The default call exercises a scenario dimension and weighted damage curves,
 variable split counts, per-asset unit costs (folded into quantity), all
-uncertainty terms, asset/event quantiles, asset EAD, and per-scenario totals,
+uncertainty terms, split and asset quantiles, EAD, and per-scenario totals,
 computed together on dask's threaded scheduler. Peak memory grows with
 --workers. It needs no geometry or raster data.
 """
@@ -53,6 +54,7 @@ from snail.damages import (
     expected_annual_damage,
     sample_direct_damages,
     sum_by_asset,
+    summarise_direct_damages,
     summarise_samples,
 )
 
@@ -72,7 +74,7 @@ def positive_int(value: str) -> int:
 
 
 def make_workload(
-    n_assets: int, n_scenarios: int, max_splits: int, seed: int
+    n_assets: int, n_scenarios: int, max_splits: int, seed: int, exposure_rate: float
 ) -> tuple[xarray.Dataset, DamageModel]:
     """Generate shared asset quantities and differing scenario/event depths."""
     rng = numpy.random.default_rng(seed)
@@ -82,7 +84,7 @@ def make_workload(
     # Per-asset unit costs, relative to the model's cost_mean
     relative_costs = rng.lognormal(0.0, 0.3, size=n_assets)
     base_depth = rng.gamma(2.0, 0.6, size=len(asset_ids))
-    base_depth[rng.random(len(asset_ids)) < 0.25] = 0.0
+    base_depth[rng.random(len(asset_ids)) >= exposure_rate] = 0.0
 
     return_periods = numpy.array(RETURN_PERIODS, dtype=float)
     event_factor = 0.4 + numpy.log(return_periods) / numpy.log(return_periods[-1])
@@ -135,6 +137,19 @@ def run(
     ead_only: bool,
 ) -> dict[str, xarray.DataArray]:
     """Run the measured invocation: sampling, aggregation and summaries."""
+    if not ead_only:
+        return dict(
+            summarise_direct_damages(
+                exposure,
+                model,
+                quantiles=QUANTILES,
+                n_samples=n_samples,
+                seed=seed,
+                keep_total_samples=True,
+            )
+            .compute()
+            .data_vars
+        )
     cost = sample_direct_damages(exposure, model, n_samples=n_samples, seed=seed)
     asset = sum_by_asset(cost.damage_cost)
     total = asset.sum("asset_id", skipna=False)  # cheaper than summing splits
@@ -142,14 +157,17 @@ def run(
         "asset_ead": expected_annual_damage(asset),
         "total_ead": expected_annual_damage(total),
     }
-    if not ead_only:
-        summaries |= {"asset_cost": asset, "total_cost": total}
     lazy = {name: summarise_samples(x, QUANTILES) for name, x in summaries.items()}
     return dict(zip(lazy, dask.compute(*lazy.values())))
 
 
 def check_result(
-    result: dict[str, xarray.DataArray], n_assets: int, n_scenarios: int, ead_only: bool
+    result: dict[str, xarray.DataArray],
+    n_assets: int,
+    n_splits: int,
+    n_scenarios: int,
+    n_samples: int,
+    ead_only: bool,
 ) -> None:
     """Check that the workload produced complete, finite quantile summaries."""
     n_events, n_q = len(RETURN_PERIODS), len(QUANTILES)
@@ -159,15 +177,20 @@ def check_result(
     }
     if not ead_only:
         expected_shapes |= {
+            "split_fraction": (n_splits, n_scenarios, n_events, n_q),
+            "split_cost": (n_splits, n_scenarios, n_events, n_q),
+            "split_ead": (n_splits, n_scenarios, n_q),
             "asset_cost": (n_assets, n_scenarios, n_events, n_q),
             "total_cost": (n_scenarios, n_events, n_q),
+            "total_samples": (n_scenarios, n_events, n_samples),
         }
     assert result.keys() == expected_shapes.keys()
     for name, shape in expected_shapes.items():
         values = result[name].values
         assert values.shape == shape, (name, values.shape)
         assert numpy.isfinite(values).all() and (values >= 0).all(), name
-        assert (numpy.diff(values, axis=-1) >= 0).all(), name
+        if name != "total_samples":
+            assert (numpy.diff(values, axis=-1) >= 0).all(), name
 
 
 @contextmanager
@@ -209,6 +232,7 @@ def main() -> None:
         help="maximum splits per asset (counts are sampled uniformly from 1 to this value)",
     )
     parser.add_argument("--samples", type=positive_int, default=1000)
+    parser.add_argument("--exposure-rate", type=float, default=0.75)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--workers", type=positive_int, help="dask threads (default: one per core)"
@@ -233,8 +257,12 @@ def main() -> None:
     args = parser.parse_args()
     if args.no_profile and args.profile is not None:
         parser.error("--profile cannot be combined with --no-profile")
+    if not 0 <= args.exposure_rate <= 1:
+        parser.error("--exposure-rate must be between 0 and 1")
 
-    exposure, model = make_workload(args.assets, args.scenarios, args.splits, args.seed)
+    exposure, model = make_workload(
+        args.assets, args.scenarios, args.splits, args.seed, args.exposure_rate
+    )
     print(
         f"Python {platform.python_version()}, NumPy {numpy.__version__}, "
         f"xarray {xarray.__version__}, dask {dask.__version__}"
@@ -242,7 +270,8 @@ def main() -> None:
     print(
         f"{args.assets:,} assets x {args.scenarios} scenarios; "
         f"{exposure.sizes['split']:,} splits; {len(RETURN_PERIODS)} events; "
-        f"{len(model.curves)} curves; {args.samples:,} samples"
+        f"{len(model.curves)} curves; {args.samples:,} samples; "
+        f"{args.exposure_rate:.1%} target exposure"
     )
     input_bytes = int(exposure.nbytes)
     print(f"Input Dataset: {input_bytes / MIB:.2f} MiB")
@@ -266,7 +295,14 @@ def main() -> None:
         f"after {memory['rss_after_bytes'] / MIB:.2f} MiB"
     )
 
-    check_result(result, args.assets, args.scenarios, args.ead_only)
+    check_result(
+        result,
+        args.assets,
+        exposure.sizes["split"],
+        args.scenarios,
+        args.samples,
+        args.ead_only,
+    )
     result_bytes = int(sum(x.nbytes for x in result.values()))
     print(f"Result arrays: {result_bytes / MIB:.2f} MiB")
     print("Result checks passed. Total EAD summaries (first 10 scenarios):")
@@ -287,6 +323,7 @@ def main() -> None:
             "scenarios": args.scenarios,
             "max_splits": args.splits,
             "samples": args.samples,
+            "exposure_rate": args.exposure_rate,
             "seed": args.seed,
             "events": len(RETURN_PERIODS),
             "curves": len(model.curves),

@@ -20,9 +20,12 @@ from snail.damages import (
     _normal_draws,
     _Sampler,
     _uniform_draws,
+    curves_from_table,
     expected_annual_damage,
+    quantile_column_names,
     sample_direct_damages,
     sum_by_asset,
+    summarise_direct_damages,
     summarise_samples,
 )
 
@@ -99,6 +102,31 @@ def test_package_exports_are_defined():
     assert {name for name in snail.__all__ if not hasattr(snail, name)} == set()
 
 
+def test_curves_from_long_table_keep_point_order_at_repeated_thresholds():
+    table = pandas.DataFrame(
+        {
+            "name": ["a", "b", "a", "a", "a"],
+            "x": [1, 1, 0, 1, numpy.nan],
+            "y": [0.2, 0.4, 0.0, 0.8, 0.0],
+        }
+    )
+    curves = curves_from_table(
+        table, id_column="name", intensity_column="x", damage_column="y"
+    )
+    assert list(curves) == ["a", "b"]
+    assert_allclose(curves["a"].damage_fraction([0, 0.5, 1]), [0, 0.1, 0.8])
+
+
+def test_quantile_column_names_use_exact_decimal_percentages():
+    assert quantile_column_names([0, 0.025, 0.07, 0.5, 1]) == [
+        "q_0",
+        "q_2.5",
+        "q_7",
+        "q_50",
+        "q_100",
+    ]
+
+
 @pytest.mark.parametrize("knots", [[0.0, 1.0, 1.0, 2.0], [0.0, 0.0, 1.0, 2.0]])
 def test_sampled_curve_matches_evaluator_at_repeated_knots(knots):
     curve = _curve(knots, [0.0, 0.2, 0.8, 1.0])
@@ -121,6 +149,120 @@ def test_event_dimension_can_be_the_return_period_coordinate(exposure):
         expected_annual_damage(samples.damage_cost, dim="return_period"),
         expected_annual_damage(reference.damage_cost),
     )
+
+
+def test_key_namespace_changes_local_draws_only(exposure):
+    baseline = _sample(exposure, key_namespace="roads")
+    rail = _sample(exposure, key_namespace="railway")
+    assert not numpy.array_equal(baseline.damage_fraction, rail.damage_fraction)
+    assert not numpy.array_equal(baseline.unit_cost, rail.unit_cost)
+    assert_array_equal(baseline.asset_id, rail.asset_id)
+    assert baseline.attrs["key_namespace"] == "roads"
+    xarray.testing.assert_identical(
+        baseline.isel(split=[1, 3]),
+        _sample(exposure.isel(split=[1, 3]), key_namespace="roads"),
+    )
+
+    systemic_model = _model(cost_systemic_cv=0.2)
+    assert_array_equal(
+        _sample(exposure, systemic_model, key_namespace="roads").damage_cost,
+        _sample(exposure, systemic_model, key_namespace="railway").damage_cost,
+    )
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_nan_intensity_propagates_through_damage_and_ead(chunked):
+    exposure = _exposure([[0, numpy.nan], [1, 2]], ["same", "same"], [1, 1], [10, 100])
+    if chunked:
+        exposure = exposure.chunk({"split": 1})
+    with pytest.raises(ValueError, match="intensity must be finite"):
+        _sample(exposure, n_samples=5)
+    samples = _sample(exposure, n_samples=5, nan="propagate")
+    assert (samples.damage_fraction[0, 0] == 0).all()
+    assert numpy.isnan(samples.damage_fraction[0, 1]).all()
+    assert numpy.isfinite(samples.unit_cost).all()
+    asset = sum_by_asset(samples.damage_cost)
+    assert numpy.isfinite(asset.isel(event=0)).all()
+    assert numpy.isnan(asset.isel(event=1)).all()
+    assert numpy.isnan(summarise_samples(expected_annual_damage(asset))).all()
+
+
+def test_group_models_preserve_order_and_share_or_separate_systemic_draws():
+    source = _exposure([[1], [1], [1], [1]], ["b", "a", "c", "d"], [1, 1, 1, 1])
+    source = source.assign_coords(split=["s", "t", "s", "u"])
+    source["asset_type"] = ("split", ["rail", "road", "rail", "unknown"])
+    rail = _model(LINEAR, cost_systemic_cv=0.4)
+    road = _model(LINEAR, cost_mean=20, cost_systemic_cv=0.4)
+    models = {"rail": rail, "road": road}
+    common = {"models": models, "by": "asset_type", "seed": 1, "n_samples": 50}
+    shared = sample_direct_damages(source, **common).compute()
+    independent = sample_direct_damages(
+        source, **common, systemic_draws="independent"
+    ).compute()
+    assert_array_equal(shared.split, source.split)
+    assert_array_equal(shared.asset_type, source.asset_type)
+    assert_array_equal(2 * shared.unit_cost[0], shared.unit_cost[1])
+    assert not numpy.array_equal(2 * independent.unit_cost[0], independent.unit_cost[1])
+    assert numpy.isnan(independent.damage_cost[3]).all()
+    keys = json.loads(independent.attrs["group_systemic_keys"])
+    single = _sample(
+        source.isel(split=[1]), road, n_samples=50, seed=1, systemic_key=keys["road"]
+    )
+    assert_array_equal(single.damage_cost, independent.damage_cost.isel(split=[1]))
+
+
+@pytest.mark.parametrize("all_dry", [False, True])
+def test_direct_summaries_match_sample_aggregation(exposure, all_dry):
+    if all_dry:
+        exposure = exposure.assign(intensity=xarray.zeros_like(exposure.intensity))
+    exposure = exposure.assign_coords(split=numpy.arange(100, 112)).chunk({"split": 3})
+    samples = _sample(exposure, n_samples=20)
+    result = summarise_direct_damages(
+        exposure,
+        _model(**FULL_UNCERTAINTY),
+        seed=42,
+        n_samples=20,
+        keep_total_samples=True,
+    ).compute()
+    asset = sum_by_asset(samples.damage_cost).rename(asset_id="asset")
+    assert_array_equal(result.split, exposure.split)
+    assert_array_equal(result.asset_id, exposure.asset_id)
+    assert_array_equal(result.asset, asset.asset)
+    assert_allclose(result.split_cost, summarise_samples(samples.damage_cost))
+    assert_allclose(result.asset_cost, summarise_samples(asset))
+    assert_allclose(result.total_samples, asset.sum("asset", skipna=False))
+    assert_allclose(result.asset_ead, summarise_samples(expected_annual_damage(asset)))
+
+
+def test_group_summaries_keep_dry_groups_and_propagate_unmapped_costs():
+    exposure = _exposure([[1], [0], [2]], ["a", "b", "c"], [1, 1, 1], [100])
+    exposure["asset_type"] = ("split", ["wet", "dry", "unknown"])
+    result = summarise_direct_damages(
+        exposure,
+        models={"wet": _model(), "dry": _model()},
+        by="asset_type",
+        seed=42,
+        n_samples=5,
+        keep_total_samples=True,
+    ).compute()
+    assert (result.group_cost.sel(model_group="dry") == 0).all()
+    assert numpy.isnan(result.group_cost.sel(model_group="unknown")).all()
+    assert numpy.isnan(result.total_ead).all()
+    assert numpy.isnan(result.total_samples).all()
+
+
+def test_summaries_keep_dry_rows_when_curve_has_damage_at_zero():
+    exposure = _exposure([[0, 0]], ["a"], [1], [10, 100]).swap_dims(
+        {"event": "return_period"}
+    )
+    exposure = exposure.expand_dims(scenario=["base", "future"])
+    model = _model({"curve": _constant_curve(0.25)})
+    result = summarise_direct_damages(
+        exposure, model, seed=42, n_samples=5, event_dim="return_period"
+    ).compute()
+    assert_array_equal(result.scenario, exposure.scenario)
+    assert (result.split_fraction == 0.25).all()
+    assert (result.total_ead > 0).all()
 
 
 def test_returns_lazy_samples_with_documented_dimensions(exposure):

@@ -1,12 +1,15 @@
 """Damage assessment"""
 
+import hashlib
 import json
 import operator
 from abc import ABC, abstractmethod
-from collections.abc import Hashable
+from collections.abc import Hashable, Mapping
+from decimal import Decimal
 from functools import partial
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
+import dask.array
 import numba
 import numpy
 import pandas
@@ -350,6 +353,37 @@ class PiecewiseLinearDamageCurve(DamageCurve):
         return ax
 
 
+def curves_from_table(
+    table: pandas.DataFrame,
+    *,
+    id_column: str = "curve_id",
+    intensity_column: str = "intensity",
+    damage_column: str = "damage",
+) -> dict[Hashable, PiecewiseLinearDamageCurve]:
+    """Build piecewise-linear curves from one row per curve point.
+
+    Rows with missing intensity or damage are ignored. Each curve needs at
+    least one complete point, and each row needs a curve identifier. Points
+    at repeated intensities keep their input order.
+    """
+    if table[id_column].isna().any():
+        raise ValueError(f"{id_column} must not contain missing curve identifiers")
+    curves = {}
+    for label, points in table.groupby(id_column, sort=False, observed=True):
+        values = (
+            points[[intensity_column, damage_column]]
+            .dropna()
+            .astype(float)
+            .rename(columns={intensity_column: "intensity", damage_column: "damage"})
+        )
+        if values.empty or not numpy.isfinite(values.to_numpy()).all():
+            raise ValueError(f"curve {label!r} must have complete and finite points")
+        curves[label] = PiecewiseLinearDamageCurve(
+            values.sort_values("intensity", kind="stable").reset_index(drop=True)
+        )
+    return curves
+
+
 # Philox key word 1 for each stream; key word 0 is the seed.
 _STREAM_IDS = {"curve": 1, "system": 2, "hazard": 3, "damage": 4, "cost": 5}
 # Philox counter word 3 marks what counter word 2 holds.
@@ -399,6 +433,10 @@ _ReturnPeriods = Annotated[
 _validate = validate_call(
     config=ConfigDict(arbitrary_types_allowed=True, validate_default=True)
 )
+_SystemicKey = Annotated[_Int, Field(ge=-(2**63), lt=2**64)]
+_Namespace = Annotated[str, Field(min_length=1)]
+_NanPolicy = Literal["raise", "propagate"]
+_SystemicDraws = Literal["shared", "independent"]
 
 
 class DamageModel(BaseModel):
@@ -494,7 +532,12 @@ def _normal_draws(seed, stream, words, flag, n):
     return ndtri(_uniform_draws(seed, stream, words, flag, n))
 
 
-def _asset_keys(asset_id: numpy.ndarray) -> numpy.ndarray:
+def _hash_key(value: str, domain: bytes) -> int:
+    digest = hashlib.blake2b(value.encode(), digest_size=8, person=domain).digest()
+    return int.from_bytes(digest, "little")
+
+
+def _asset_keys(asset_id: numpy.ndarray, namespace: str | None = None) -> numpy.ndarray:
     """A stable 64-bit key for each asset identifier."""
     if pandas.isna(asset_id).any():
         raise ValueError("asset_id must not be missing")
@@ -502,12 +545,18 @@ def _asset_keys(asset_id: numpy.ndarray) -> numpy.ndarray:
     if len(numpy.unique(keys)) != len(pandas.unique(asset_id)):
         # For example 1 and "1": object arrays hash their string forms
         raise ValueError("asset_id values must have distinct keys")
+    if namespace is not None:
+        keys = keys ^ numpy.uint64(_hash_key(namespace, b"snail.asset"))
     return keys
 
 
-def _check_values(values: numpy.ndarray, name: str) -> None:
-    if not (numpy.isfinite(values).all() and (values >= 0).all()):
-        raise ValueError(f"{name} must be finite and non-negative")
+def _check_values(values: numpy.ndarray, name: str, allow_nan: bool = False) -> None:
+    valid = numpy.isfinite(values) & (values >= 0)
+    if allow_nan:
+        valid |= numpy.isnan(values)
+    if not valid.all():
+        suffix = " or NaN" if allow_nan else ""
+        raise ValueError(f"{name} must be finite and non-negative{suffix}")
 
 
 @numba.njit(inline="always")
@@ -613,22 +662,24 @@ class _Sampler:
                 0.0, 1.0 + model.cost_systemic_cv * z
             )
         # If no curve damages at zero intensity, dry splits need no work
-        self.skip_dry = all(
-            (numpy.asarray(c.damage_fraction(numpy.zeros(1)), dtype=float) <= 0).all()
-            for c in self.curves
-        )
+        self.skip_dry = _zero_at_zero(self.curves)
 
     def _draws(self, stream: str, keys: numpy.ndarray) -> numpy.ndarray:
         """Normal draws for each key, (len(keys), n)."""
         unique, inverse = numpy.unique(keys, return_inverse=True)
         return _normal_draws(self.seed, stream, unique, _COUNTER_LOCAL, self.n)[inverse]
 
-    def damage_fraction(self, intensity, key):
+    def damage_fraction(self, intensity, key, allow_nan=False):
         """(..., e) intensity and (...) keys -> (..., e, n) damage fraction."""
-        _check_values(intensity, "intensity")
+        _check_values(intensity, "intensity", allow_nan)
         n = self.n
         shape, n_event = intensity.shape[:-1], intensity.shape[-1]
         intensity = intensity.reshape(-1, n_event)
+        missing = numpy.isnan(intensity) if allow_nan else None
+        if missing is not None and missing.any():
+            intensity = numpy.where(missing, 0.0, intensity)
+        else:
+            missing = None
         keys = numpy.broadcast_to(key, shape).reshape(-1)
         rows = (
             numpy.flatnonzero((intensity > 0).any(axis=1))
@@ -641,6 +692,8 @@ class _Sampler:
             fraction = numpy.zeros((len(intensity), n_event, n))
             if len(rows):
                 fraction[rows] = self._fraction(intensity[rows], keys[rows])
+        if missing is not None:
+            fraction[missing] = numpy.nan
         return fraction.reshape(*shape, n_event, n)
 
     def _fraction(self, x, keys):
@@ -670,17 +723,22 @@ class _Sampler:
 @_validate
 def sample_direct_damages(
     exposure: xarray.Dataset,
-    model: DamageModel,
+    model: DamageModel | None = None,
     *,
     n_samples: Annotated[_Int, Field(gt=0)] = 1000,
     seed: Annotated[_Int, Field(ge=0, lt=2**64)],
-    systemic_key: Annotated[_Int, Field(ge=-(2**63), lt=2**64)] | None = None,
+    systemic_key: _SystemicKey | None = None,
     event_dim: Hashable = "event",
+    key_namespace: _Namespace | None = None,
+    nan: _NanPolicy = "raise",
+    models: Mapping[str, DamageModel] | None = None,
+    by: Hashable | None = None,
+    systemic_draws: _SystemicDraws = "shared",
 ) -> xarray.Dataset:
     """Sample direct damages of asset splits under the uncertainty model.
 
     Returns lazy, dask-backed samples for every split. Sum them to assets
-    with :func:`sum_by_asset`, or to a total with ``.sum("split")``, sample
+    with :func:`sum_by_asset`, or to a total with ``.sum("split", skipna=False)``, sample
     by sample, then summarise with :func:`summarise_samples` and
     :func:`expected_annual_damage`. Compute related summaries in one
     ``dask.compute`` call, so samples are drawn once.
@@ -692,8 +750,8 @@ def sample_direct_damages(
 
         - ``intensity``, the central hazard intensity, with dimensions
           ``split``, the event dimension, and any others, for example ``scenario``.
-          Must be finite and non-negative: the caller decides what missing
-          data means.
+          Values must be finite and non-negative, except for NaNs when
+          ``nan="propagate"``.
         - ``quantity``, the non-negative quantity of each split in the units
           of the cost (count, length or area), on a subset of the dimensions
           of ``intensity`` other than the event dimension.
@@ -701,8 +759,9 @@ def sample_direct_damages(
           Identifiers key the asset's random draws, so must be stable.
 
         Coordinates, such as ``return_period`` on ``event``, are kept.
-    model : DamageModel
-        Damage curves, cost and uncertainty parameters.
+    model : DamageModel, optional
+        Damage curves, cost and uncertainty parameters for all splits.
+        Supply either this model or ``models``.
     n_samples : int, default 1000
         Number of simulation samples.
     seed : int
@@ -717,6 +776,22 @@ def sample_direct_damages(
     event_dim : hashable, default "event"
         Name of the intensity dimension containing hazard events, for example
         ``"return_period"``. The result retains that name.
+    key_namespace : str, optional
+        Namespace for the per-asset hazard, damage and cost draws. Use a
+        stable layer identifier if the same asset labels can occur in
+        different layers. Output labels and systemic draws are unchanged.
+    nan : {"raise", "propagate"}, default "raise"
+        Propagate NaN intensity to fraction and cost samples at that event,
+        or reject it. Unit costs do not depend on intensity.
+    models : mapping of str to DamageModel, optional
+        Model for each group in ``by``. Outputs are in the original split
+        order. Unmapped groups have NaN samples.
+    by : hashable, optional
+        Name of the split-level variable with group labels for ``models``.
+    systemic_draws : {"shared", "independent"}, default "shared"
+        Share systemic draws across groups, or derive one systemic key per
+        group from the group label and the supplied ``systemic_key``. Per-asset
+        draws use the same keys as a single-model call.
 
     Returns
     -------
@@ -744,7 +819,8 @@ def sample_direct_damages(
     inverse normal CDF. Curve choice is the inverse CDF of the normalised
     weights. So:
 
-    - an asset's draws depend only on ``(seed, asset_id, n_samples)``, not on
+    - an asset's draws depend only on seed, namespace, asset ID and sample
+      count, not on
       the other splits, their order or chunks; and the first ``m`` samples
       are the same for any ``n_samples >= m``
     - scenarios use common random numbers: an asset gets the same draws in
@@ -762,6 +838,27 @@ def sample_direct_damages(
     Samples are computed in chunks of splits of about 16 MB each, so memory
     depends on the number of dask workers, not the number of splits.
     """
+    if (model is None) == (models is None):
+        raise ValueError("supply exactly one of model and models")
+    if (by is None) != (models is None):
+        raise ValueError("by and models must be supplied together")
+    if by is None and systemic_draws != "shared":
+        raise ValueError("independent systemic draws require grouped models")
+    intensity, quantity = _exposure_arrays(exposure, event_dim, nan)
+    options = {
+        "n_samples": n_samples,
+        "seed": seed,
+        "systemic_key": systemic_key,
+        "event_dim": event_dim,
+        "key_namespace": key_namespace,
+        "nan": nan,
+    }
+    if models is None:
+        return _sample_model(exposure, intensity, quantity, model, **options)
+    return _sample_groups(exposure, intensity, models, by, systemic_draws, options)
+
+
+def _exposure_arrays(exposure, event_dim, nan):
     for name in ("intensity", "quantity", "asset_id"):
         if name not in exposure.variables:
             raise ValueError(f"exposure must have a {name} variable")
@@ -770,24 +867,48 @@ def sample_direct_damages(
         raise ValueError("event_dim must differ from split and sample")
     if not {"split", event_dim} <= set(intensity.dims):
         raise ValueError(f"intensity must have dimensions split and {event_dim}")
+    if intensity.sizes[event_dim] == 0 or "sample" in exposure.dims:
+        raise ValueError(
+            "exposure must have at least one event and no sample dimension"
+        )
     if exposure["asset_id"].dims != ("split",):
         raise ValueError("asset_id must have dimension split")
     if not set(quantity.dims) <= set(intensity.dims) - {event_dim}:
         raise ValueError(
             "quantity dimensions must be intensity dimensions except event_dim"
         )
+    allow_nan = nan == "propagate"
     for array in (intensity, quantity):
         if not array.chunks:  # in memory
-            _check_values(array.values, array.name)
+            _check_values(array.values, array.name, allow_nan and array is intensity)
+    return intensity, quantity
 
-    asset_id = exposure["asset_id"].values  # labels, in memory
-    key = xarray.DataArray(_asset_keys(asset_id), dims="split")
-    sampler = _Sampler(model, n_samples, seed, systemic_key)
-    other = intensity.sizes.keys() - {"split", event_dim}
+
+def _sample_chunks(intensity, asset_id, n_samples):
     values_per_split = n_samples * intensity.size // max(1, intensity.sizes["split"])
     split_chunk = max(1, _CHUNK_VALUES // max(1, values_per_split))
-    chunks = {"split": _split_chunks(asset_id, split_chunk)}
-    chunks |= dict.fromkeys(other | {event_dim}, -1)
+    return dict.fromkeys(intensity.dims, -1) | {
+        "split": _split_chunks(asset_id, split_chunk)
+    }
+
+
+def _sample_model(
+    exposure,
+    intensity,
+    quantity,
+    model,
+    *,
+    n_samples,
+    seed,
+    systemic_key,
+    event_dim,
+    key_namespace,
+    nan,
+):
+    asset_id = exposure["asset_id"].values  # labels, in memory
+    key = xarray.DataArray(_asset_keys(asset_id, key_namespace), dims="split")
+    sampler = _Sampler(model, n_samples, seed, systemic_key)
+    chunks = _sample_chunks(intensity, asset_id, n_samples)
 
     def chunked(array):  # data only: coordinates stay as given
         array = array.drop_vars(array.coords)
@@ -799,6 +920,7 @@ def sample_direct_damages(
         chunked(key),
         input_core_dims=[[event_dim], []],
         output_core_dims=[[event_dim, "sample"]],
+        kwargs={"allow_nan": nan == "propagate"},
         dask="parallelized",
         output_dtypes=[float],
         dask_gufunc_kwargs={"output_sizes": {"sample": n_samples}},
@@ -822,16 +944,114 @@ def sample_direct_damages(
             "unit_cost": unit_cost,
         }
     )
-    model_json = model.model_dump(exclude={"curves", "curve_weights"})
-    model_json["curve_weights"] = model.curve_probabilities
-    attrs = {"seed": seed, "n_samples": n_samples, "model": json.dumps(model_json)}
+    attrs = _sample_attrs(seed, n_samples, systemic_key, key_namespace)
+    attrs["model"] = json.dumps(_model_metadata(model))
+    return _label_samples(samples, exposure, n_samples, attrs)
+
+
+def _model_metadata(model):
+    metadata = model.model_dump(exclude={"curves", "curve_weights"})
+    return metadata | {"curve_weights": model.curve_probabilities}
+
+
+def _sample_attrs(seed, n_samples, systemic_key, key_namespace):
+    attrs = {"seed": seed, "n_samples": n_samples}
     if systemic_key is not None:
         attrs["systemic_key"] = systemic_key
+    if key_namespace is not None:
+        attrs["key_namespace"] = key_namespace
+    return attrs
+
+
+def _label_samples(samples, exposure, n_samples, attrs):
     return (
         samples.assign_coords(exposure.coords)
-        .assign_coords(asset_id=("split", asset_id), sample=numpy.arange(n_samples))
+        .assign_coords(asset_id=exposure["asset_id"], sample=numpy.arange(n_samples))
         .assign_attrs(attrs)
     )
+
+
+def _group_labels(exposure, by):
+    if by not in exposure.variables or exposure[by].dims != ("split",):
+        raise ValueError(f"{by!r} must be a variable on the split dimension")
+    return exposure[by].values
+
+
+def _sample_groups(exposure, intensity, models, by, systemic_draws, options):
+    labels = _group_labels(exposure, by)
+    _asset_keys(exposure["asset_id"].values)
+    codes, names = pandas.factorize(labels)
+    n = options["n_samples"]
+    key = options["systemic_key"]
+    parts, positions, group_keys = [], [], {}
+    unmapped = numpy.ones(len(labels), dtype=bool)
+    for code, name in enumerate(names):
+        if name not in models:
+            continue
+        rows = numpy.flatnonzero(codes == code)
+        unmapped[rows] = False
+        group_key = key
+        if systemic_draws == "independent":
+            group_key = _hash_key(json.dumps([key, name]), b"snail.systemic")
+        group_keys[name] = group_key
+        group = exposure.isel(split=rows)
+        parts.append(
+            _sample_model(
+                group,
+                group.intensity,
+                group.quantity,
+                models[name],
+                **(options | {"systemic_key": group_key}),
+            ).reset_coords(drop=True)
+        )
+        positions.append(rows)
+    if unmapped.any() or not parts:
+        rows = numpy.flatnonzero(unmapped)
+        missing = intensity.isel(split=rows)
+        ids = exposure["asset_id"].values[rows]
+        chunks = _sample_chunks(missing, ids, n)
+        dims = (
+            *[dim for dim in missing.dims if dim != options["event_dim"]],
+            options["event_dim"],
+            "sample",
+        )
+        shape = tuple(n if dim == "sample" else missing.sizes[dim] for dim in dims)
+        fraction = xarray.DataArray(
+            dask.array.full(
+                shape, numpy.nan, chunks=tuple(chunks.get(dim, n) for dim in dims)
+            ),
+            dims=dims,
+        )
+        unit_cost = xarray.DataArray(
+            dask.array.full((len(rows), n), numpy.nan, chunks=(chunks["split"], n)),
+            dims=("split", "sample"),
+        )
+        parts.append(
+            xarray.Dataset(
+                {
+                    "damage_fraction": fraction,
+                    "damage_cost": fraction,
+                    "unit_cost": unit_cost,
+                }
+            ).assign_coords(sample=numpy.arange(n))
+        )
+        positions.append(rows)
+
+    # Concatenate along the positional axis so duplicate split labels are safe.
+    parts = [part.drop_vars("split", errors="ignore") for part in parts]
+    samples = xarray.concat(
+        parts, dim="split", positions=positions, combine_attrs="drop"
+    )
+    attrs = _sample_attrs(options["seed"], n, key, options["key_namespace"])
+    attrs.update(
+        models=json.dumps(
+            {name: _model_metadata(model) for name, model in models.items()}
+        ),
+        by=str(by),
+        systemic_draws=systemic_draws,
+        group_systemic_keys=json.dumps(group_keys),
+    )
+    return _label_samples(samples, exposure, n, attrs).assign_coords({by: exposure[by]})
 
 
 def _split_chunks(asset_id: numpy.ndarray, size: int) -> int | tuple[int, ...]:
@@ -860,6 +1080,8 @@ def sum_by_asset(samples: xarray.DataArray, asset_id: Hashable = "asset_id"):
     by asset: :func:`sample_direct_damages` then puts each asset in one chunk.
     """
     labels = samples[asset_id]
+    if not samples.sizes["split"]:
+        return samples.swap_dims({"split": asset_id})
     if labels.chunks:
         labels = labels.compute()
         samples = samples.assign_coords({asset_id: labels})
@@ -870,7 +1092,6 @@ def sum_by_asset(samples: xarray.DataArray, asset_id: Hashable = "asset_id"):
         chunk = numpy.repeat(numpy.arange(len(sizes)), sizes)
         if (pandas.Series(chunk).groupby(labels.values).nunique() == 1).all():
             method = "blockwise"
-    # Samples have no NaN: skipping it would cost a pass
     return samples.groupby(asset_id).sum(method=method, skipna=False)
 
 
@@ -889,6 +1110,15 @@ def _quantiles(samples: numpy.ndarray, quantiles, overwrite=False) -> numpy.ndar
     values = numpy.where(t >= 0.5, b - (b - a) * (1 - t), a + (b - a) * t)
     values[numpy.isnan(samples[..., -1])] = numpy.nan
     return values
+
+
+@_validate
+def quantile_column_names(quantiles: _Quantiles) -> list[str]:
+    """Format fractional quantiles as percentage column names for export."""
+    return [
+        f"q_{format(Decimal(str(q)) * 100, 'f').rstrip('0').rstrip('.')}"
+        for q in quantiles
+    ]
 
 
 @_validate
@@ -932,6 +1162,128 @@ def summarise_samples(
             "allow_rechunk": True,
         },
     ).assign_coords(quantile=quantiles)
+
+
+@_validate
+def summarise_direct_damages(
+    exposure: xarray.Dataset,
+    model: DamageModel | None = None,
+    *,
+    quantiles: _Quantiles = (0.05, 0.5, 0.95),
+    keep_total_samples: bool = False,
+    n_samples: Annotated[_Int, Field(gt=0)] = 1000,
+    seed: Annotated[_Int, Field(ge=0, lt=2**64)],
+    systemic_key: _SystemicKey | None = None,
+    event_dim: Hashable = "event",
+    key_namespace: _Namespace | None = None,
+    nan: _NanPolicy = "raise",
+    models: Mapping[str, DamageModel] | None = None,
+    by: Hashable | None = None,
+    systemic_draws: _SystemicDraws = "shared",
+) -> xarray.Dataset:
+    """Sample once and return split, asset, group and total damage quantiles.
+
+    Takes the exposure and sampling options of :func:`sample_direct_damages`.
+    Reads intensity to find splits with known zero damage before sampling and
+    restores their zero summaries in the original split order. The returned
+    summaries are lazy. Compute or write the dataset together to share the
+    underlying sample tasks across outputs.
+
+    The result includes ``split_fraction``, ``split_cost``, ``asset_cost`` and
+    ``total_cost``. Assets are labelled by the ``asset`` dimension. With grouped
+    models, ``group_cost`` is labelled by ``model_group``. If exposure includes
+    a ``return_period`` coordinate on the event dimension, also includes
+    ``split_ead``, ``asset_ead``, ``total_ead`` and, for grouped models,
+    ``group_ead``. With ``keep_total_samples=True``, ``total_samples`` holds
+    the unsummarised total cost so callers can add totals across calls before
+    taking quantiles. NaNs propagate when summing splits, including for
+    unmapped groups. Only sum costs expressed in compatible units.
+    """
+    intensity, quantity = _exposure_arrays(exposure, event_dim, nan)
+    # Validate even those quantities that belong to splits omitted below.
+    valid_quantity = (numpy.isfinite(quantity) & (quantity >= 0)).all()
+    active = _active_splits(exposure, intensity, model, models, by, nan)
+    active, valid_quantity = dask.compute(active, valid_quantity)
+    if not valid_quantity.item():
+        raise ValueError("quantity must be finite and non-negative")
+    rows = numpy.flatnonzero(active.values)
+    indexed = exposure.assign_coords(split=numpy.arange(len(active)))
+    samples = sample_direct_damages(
+        indexed.isel(split=rows),
+        model,
+        n_samples=n_samples,
+        seed=seed,
+        systemic_key=systemic_key,
+        event_dim=event_dim,
+        key_namespace=key_namespace,
+        nan=nan,
+        models=models,
+        by=by,
+        systemic_draws=systemic_draws,
+    )
+    cost = samples.damage_cost
+    asset = sum_by_asset(cost).rename(asset_id="asset")
+    asset_labels = pandas.factorize(exposure["asset_id"].values, sort=True)[1]
+    total = asset.sum("asset", skipna=False)
+    costs = {"split": cost, "asset": asset, "total": total}
+    if by is not None:
+        labels = _group_labels(exposure, by)
+        group_labels = labels[~pandas.isna(labels)]
+        named = ~pandas.isna(labels[rows])
+        group = cost.isel(split=named).assign_coords(
+            model_group=("split", labels[rows][named])
+        )
+        costs["group"] = sum_by_asset(group, "model_group")
+
+    outputs = {"split_fraction": summarise_samples(samples.damage_fraction, quantiles)}
+    for level, values in costs.items():
+        outputs[f"{level}_cost"] = summarise_samples(values, quantiles)
+        if "return_period" in values.coords:
+            outputs[f"{level}_ead"] = summarise_samples(
+                expected_annual_damage(values, dim=event_dim), quantiles
+            )
+    if keep_total_samples:
+        outputs["total_samples"] = total
+    result = xarray.Dataset(outputs, attrs=samples.attrs).reindex(
+        split=indexed.split, asset=asset_labels, fill_value=0.0
+    )
+    if by is not None:
+        result = result.reindex(
+            model_group=pandas.factorize(group_labels, sort=True)[1], fill_value=0.0
+        )
+    coords = dict(indexed.coords)
+    coords["asset_id"] = ("split", exposure["asset_id"].values)
+    if "split" in exposure.coords:
+        coords["split"] = exposure.coords["split"]
+    if by is not None:
+        coords[by] = ("split", labels)
+    return result.assign_coords(coords)
+
+
+def _active_splits(exposure, intensity, model, models, by, nan):
+    if models is None:
+        always_sample = model is None or not _zero_at_zero(model.curves.values())
+    elif by is None:
+        always_sample = True
+    else:
+        labels = _group_labels(exposure, by)
+        zero_models = [
+            label
+            for label, model in models.items()
+            if _zero_at_zero(model.curves.values())
+        ]
+        always_sample = xarray.DataArray(~numpy.isin(labels, zero_models), dims="split")
+    # NaNs and invalid values also stay active so the sampler can apply its
+    # configured missing-data policy and reject invalid inputs.
+    axes = set(intensity.dims) - {"split"}
+    return (intensity != 0).any(dim=axes) | always_sample
+
+
+def _zero_at_zero(curves):
+    return all(
+        (numpy.asarray(curve.damage_fraction(numpy.zeros(1)), dtype=float) <= 0).all()
+        for curve in curves
+    )
 
 
 @_validate

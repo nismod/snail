@@ -8,6 +8,7 @@ from snail.damages import (
     expected_annual_damage,
     sample_direct_damages,
     sum_by_asset,
+    summarise_direct_damages,
     summarise_samples,
 )
 from snail.grid import GridDefinition
@@ -43,6 +44,7 @@ __all__ = [
     "split",
     "split_features",
     "sum_by_asset",
+    "summarise_direct_damages",
     "summarise_samples",
     "write_features",
 ]

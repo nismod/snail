@@ -14,6 +14,10 @@ Added
   :func:`snail.damages.sample_direct_damages` generate lazy xarray samples
   over asset splits, events and scenario dimensions. Local draws are keyed
   by asset so the same sample can be followed across scenarios.
+- :func:`snail.damages.summarise_direct_damages` returns quantiles of split,
+  asset, group and total damages from the same samples and skips splits
+  with known zero damage before sampling. The damage API also supports
+  grouped models, layer namespaces and optional NaN propagation.
 - :func:`snail.split <snail.operations.split>` and :func:`snail.overlay
   <snail.operations.overlay>` split features along grids, and attribute raster
   values, for any geometry type. Given a GeoDataFrame they return a
