@@ -58,9 +58,10 @@ For batch-by-batch measurement, pass the Arrow stream through
 concatenated series to :func:`snail.measurement.total_mismatches` to check
 conservation across the stream.
 
-Map known non-vulnerable asset types to ``None`` for zero damages. Unmapped
-types produce NaN. Pass ``include_totals=False`` when asset types use
-incompatible cost units.
+Map known non-vulnerable asset types to ``None`` for zero damage at valid
+intensities. With ``nan="propagate"``, missing intensities still produce NaN.
+Unmapped types produce NaN for all intensities. Pass ``include_totals=False``
+when asset types use incompatible cost units.
 
 With a common seed, ``key_namespace`` identifies the same assets across
 hazard calls. ``systemic_key`` controls the shared curve-choice and systemic

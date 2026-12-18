@@ -301,7 +301,9 @@ def test_missing_scenarios_do_not_send_dry_splits_to_the_sampler(monkeypatch):
 
 
 def test_explicit_zero_group_and_optional_totals():
-    exposure = _exposure([[1], [numpy.nan], [2]], ["a", "b", "c"], [1, 1, 1], [100])
+    exposure = _exposure(
+        [[1, 1], [2, numpy.nan], [2, 2]], ["a", "b", "c"], [1, 1, 1], [10, 100]
+    ).chunk({"split": 1})
     exposure["asset_type"] = ("split", ["wet", "zero", "unknown"])
     kwargs = {
         "models": {"wet": _model(), "zero": None},
@@ -311,13 +313,26 @@ def test_explicit_zero_group_and_optional_totals():
         "nan": "propagate",
     }
     samples = sample_direct_damages(exposure, **kwargs).compute()
-    assert (samples.damage_cost[1] == 0).all()
+    for name in ("damage_fraction", "damage_cost"):
+        assert (samples[name][1, 0] == 0).all()
+        assert numpy.isnan(samples[name][1, 1]).all()
     summary = summarise_direct_damages(
         exposure, **kwargs, include_totals=False
     ).compute()
-    assert (summary.group_cost.sel(model_group="zero") == 0).all()
+    zero_cost = summary.group_cost.sel(model_group="zero")
+    assert (zero_cost.isel(event=0) == 0).all()
+    assert numpy.isnan(zero_cost.isel(event=1)).all()
+    assert numpy.isnan(summary.group_ead.sel(model_group="zero")).all()
     assert numpy.isnan(summary.group_cost.sel(model_group="unknown")).all()
     assert "total_cost" not in summary
+
+
+@pytest.mark.parametrize("fn", [sample_direct_damages, summarise_direct_damages])
+def test_zero_groups_reject_nan_under_strict_policy(fn):
+    exposure = _exposure([[numpy.nan]], ["a"], [1], [10]).chunk()
+    exposure["asset_type"] = ("split", ["zero"])
+    with pytest.raises(ValueError, match="intensity must be finite"):
+        fn(exposure, models={"zero": None}, by="asset_type", seed=1).compute()
 
 
 def test_returns_lazy_samples_with_documented_dimensions(exposure):

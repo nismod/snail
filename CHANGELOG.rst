@@ -23,7 +23,8 @@ Added
   :func:`snail.measurement.whole_features` keeps each feature together for
   streaming measurements, and partial asset measures can be summed across
   batches for conservation checks.
-- Grouped damage models accept ``None`` for known non-vulnerable types.
+- Grouped damage models accept ``None`` for known non-vulnerable types, with
+  zero damage at valid intensities and the same NaN policy as other models.
   Pass ``include_totals=False`` to omit cross-group damage totals.
 - :func:`snail.split <snail.operations.split>` and :func:`snail.overlay
   <snail.operations.overlay>` split features along grids, and attribute raster

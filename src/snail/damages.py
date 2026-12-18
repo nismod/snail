@@ -786,7 +786,8 @@ def sample_direct_damages(
     models : mapping of str to DamageModel, optional
         Model for each group in ``by``. Outputs are in the original split
         order. Unmapped groups have NaN samples. Map a group to None for
-        zero damage regardless of intensity.
+        zero damage at valid intensities. Missing intensities still follow
+        the ``nan`` policy.
     by : hashable, optional
         Name of the split-level variable with group labels for ``models``.
     systemic_draws : {"shared", "independent"}, default "shared"
@@ -1037,19 +1038,28 @@ def _sample_groups(exposure, intensity, models, by, systemic_draws, options):
 
 def _constant_samples(exposure, intensity, rows, options, fill):
     n = options["n_samples"]
-    missing = intensity.isel(split=rows)
+    subset = intensity.isel(split=rows)
     ids = exposure["asset_id"].values[rows]
-    chunks = _sample_chunks(missing, ids, n)
+    chunks = _sample_chunks(subset, ids, n)
     dims = (
-        *[dim for dim in missing.dims if dim != options["event_dim"]],
+        *[dim for dim in subset.dims if dim != options["event_dim"]],
         options["event_dim"],
         "sample",
     )
-    shape = tuple(n if dim == "sample" else missing.sizes[dim] for dim in dims)
+    shape = tuple(n if dim == "sample" else subset.sizes[dim] for dim in dims)
     fraction = xarray.DataArray(
         dask.array.full(shape, fill, chunks=tuple(chunks.get(dim, n) for dim in dims)),
         dims=dims,
     )
+    if fill == 0:
+        checked = xarray.apply_ufunc(
+            _checked,
+            xarray.DataArray(subset.variable).chunk(chunks),
+            kwargs={"name": "intensity", "allow_nan": options["nan"] == "propagate"},
+            dask="parallelized",
+            output_dtypes=[subset.dtype],
+        )
+        fraction = fraction.where(checked.notnull())
     unit_cost = xarray.DataArray(
         dask.array.full((len(rows), n), fill, chunks=(chunks["split"], n)),
         dims=("split", "sample"),
@@ -1072,8 +1082,10 @@ def _split_chunks(asset_id: numpy.ndarray, size: int) -> int | tuple[int, ...]:
     return tuple(numpy.diff(numpy.unique(numpy.r_[0, bounds, n])).tolist())
 
 
-def _checked(values: numpy.ndarray, name: str) -> numpy.ndarray:
-    _check_values(values, name)
+def _checked(
+    values: numpy.ndarray, name: str, allow_nan: bool = False
+) -> numpy.ndarray:
+    _check_values(values, name, allow_nan)
     return values
 
 
@@ -1266,12 +1278,6 @@ def summarise_direct_damages(
         missing = indexed.intensity.isnull() & ~active.assign_coords(
             split=indexed.split
         )
-        if by is not None:
-            zero = xarray.DataArray(
-                numpy.isin(labels, [k for k, v in models.items() if v is None]),
-                dims="split",
-            )
-            missing = missing & ~zero
         result = _restore_missing_summaries(
             result,
             missing,
@@ -1332,9 +1338,17 @@ def _active_splits(exposure, intensity, model, models, by, nan):
         if model is not None and _zero_at_zero(model.curves.values())
     ]
     zero = [label for label, model in models.items() if model is None]
-    return (
-        active | xarray.DataArray(~numpy.isin(labels, dry_at_zero), dims="split")
-    ) & xarray.DataArray(~numpy.isin(labels, zero), dims="split")
+    if not zero:
+        return active | xarray.DataArray(~numpy.isin(labels, dry_at_zero), dims="split")
+    invalid = (intensity < 0) | numpy.isinf(intensity)
+    if nan == "raise":
+        invalid = invalid | intensity.isnull()
+    known_zero = xarray.DataArray(numpy.isin(labels, zero), dims="split")
+    return xarray.where(
+        known_zero,
+        invalid.any(dim=axes),
+        active | xarray.DataArray(~numpy.isin(labels, dry_at_zero), dims="split"),
+    )
 
 
 def _zero_at_zero(curves):
