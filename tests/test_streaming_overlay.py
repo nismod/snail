@@ -287,9 +287,6 @@ def test_split_drops_null_geometries():
     assert result.column("name").to_pylist() == ["point"]
 
 
-# -- 0.6 functions, deprecated -------------------------------------------------
-
-
 def test_new_functions_do_not_warn(two_band_raster, lines_over_raster):
     with warnings.catch_warnings():
         warnings.simplefilter("error", FutureWarning)

@@ -42,6 +42,7 @@ from snail import core, intersection, io, operations
             ),
         ),
         (core, ("get_cell_indices",)),
+        (core.intersections, ("get_cell_indices",)),
     ],
 )
 def test_removed_06_aliases_are_absent(module, names):

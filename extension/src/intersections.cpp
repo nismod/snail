@@ -5,7 +5,6 @@
 #include <ostream>
 #include <sstream>
 #include <string>
-#include <tuple>
 #include <vector>
 
 #include <pybind11/numpy.h>
@@ -146,22 +145,6 @@ py::object splitPolygon(py::object polygon, int nrows, int ncols,
   return polygonsFromPieces(splits);
 }
 
-std::tuple<int, int> get_cell_indices(py::object linestring, int nrows, int ncols,
-                                      std::vector<double> transform) {
-  py::tuple bounds = linestring.attr("bounds");
-  double minx = (py::float_)bounds[0];
-  double miny = (py::float_)bounds[1];
-  double maxx = (py::float_)bounds[2];
-  double maxy = (py::float_)bounds[3];
-  // NOLINTNEXTLINE(cppcoreguidelines-avoid-magic-numbers)
-  geo::Coord midpoint = geo::Coord((maxx + minx) * 0.5, (maxy + miny) * 0.5);
-
-  transform::Affine affine(transform[0], transform[1], transform[2], transform[3], transform[4],
-                           transform[5]); // NOLINT(cppcoreguidelines-avoid-magic-numbers)
-  grid::Grid grid(ncols, nrows, affine);
-  return grid.cellIndices(midpoint);
-}
-
 } // namespace snail
 
 // NOLINTNEXTLINE
@@ -173,10 +156,6 @@ PYBIND11_MODULE(intersections, m) {
         pybind11::arg("ncols"), pybind11::arg("transform"),
         pybind11::arg("bounded") = false,
         "Split LineString along a grid, returning LineString pieces");
-  m.def("get_cell_indices", &snail::get_cell_indices,
-        pybind11::arg("linestring"), pybind11::arg("nrows"),
-        pybind11::arg("ncols"), pybind11::arg("transform"),
-        "Get LineString cell indices in a grid");
   m.def("split_polygon", &snail::splitPolygon, pybind11::arg("polygon"),
         pybind11::arg("nrows"), pybind11::arg("ncols"),
         pybind11::arg("transform"),

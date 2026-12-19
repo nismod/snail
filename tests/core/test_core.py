@@ -68,26 +68,6 @@ def test_linestring_splitting_issue_61():
             )
 
 
-@pytest.mark.parametrize(
-    "test_linestring,expected",
-    [
-        (
-            LineString([(0.25, 1.25), (0.5, 1.5), (0.5, 1.75)]),
-            (0, 1),
-        ),
-        (
-            LineString([(1.25, 1.25), (1.5, 1.5), (1.5, 1.75)]),
-            (1, 1),
-        ),
-    ],
-)
-def test_get_cell_indices(test_linestring, expected):
-    cell_indices = snail.core.intersections.get_cell_indices(
-        test_linestring, nrows, ncols, transform
-    )
-    assert cell_indices == expected
-
-
 def assert_split_pieces_cover_polygon(polygon, splits):
     """The valid, non-overlapping splits should exactly cover the polygon."""
     assert len(splits) > 0

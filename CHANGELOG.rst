@@ -101,7 +101,10 @@ Removed
   ``band_column_name``: use :func:`snail.overlay <snail.operations.overlay>`,
   :class:`snail.sampling.RasterSampler` or
   :meth:`GridDefinition.from_raster <snail.grid.GridDefinition.from_raster>`.
-- ``snail.core.get_cell_indices``: use :func:`snail.split <snail.operations.split>`.
+- ``snail.core.intersections.get_cell_indices`` and its aliases
+  ``snail.core.get_cell_indices`` and ``snail.intersection.get_cell_indices``.
+  The old function used the midpoint of the geometry's bounding box. Use
+  :func:`snail.split <snail.operations.split>` to get the cell of each split piece.
 - The ``snail.overlay`` module: import from :mod:`snail.operations`.
 - CLI options ``-x/--experimental`` and ``--lazy-rasters``. There is one
   splitter, and rasters are always read in windows.
@@ -114,6 +117,4 @@ Removed
   :func:`snail.damages.sum_by_asset` or sum over ``split`` to aggregate samples,
   then call :func:`snail.damages.summarise_samples` for quantiles.
 - ``snail.overlay.parse_bands`` moved to :func:`snail.rasters.parse_bands`.
-- ``snail.intersection.get_cell_indices``, a re-export of the C++ function: use
-  :func:`snail.split <snail.operations.split>`.
 - ``snail.tqdm_standin``, and the ``SNAIL_PROGRESS`` progress bar.

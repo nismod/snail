@@ -1018,6 +1018,13 @@ TEST_CASE("Line pieces are recorded in the cell they lie in", "[cells]") {
   REQUIRE(!snail::operations::inGrid(pieces.cells[2], grid));
 }
 
+TEST_CASE("Grid cell lookup returns column and row on a north-up grid", "[cells]") {
+  snail::grid::Grid grid(4, 2, snail::transform::Affine(2, 0, 10, 0, -3, 20));
+
+  REQUIRE(grid.cellIndices({11, 18.5}) == std::make_tuple(0, 0));
+  REQUIRE(grid.cellIndices({17, 15.5}) == std::make_tuple(3, 1));
+}
+
 TEST_CASE("A bounded line's stretch outside the grid is one piece outside it", "[cells]") {
   snail::grid::Grid grid(2, 2, snail::transform::Affine());
   linestr line = {{-2.5, 0.5}, {3.5, 0.5}};
