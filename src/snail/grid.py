@@ -1,12 +1,36 @@
 """The regular grid of a raster: its shape, transform and CRS"""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pyproj
+import pyproj.exceptions
 import rasterio
+import rasterio.crs
 import rioxarray  # noqa: F401  # register the xarray .rio accessor
 import xarray
+
+
+def _parse_crs(crs) -> pyproj.CRS | None:
+    # rasterio can represent a missing CRS as an empty one
+    if crs is None or (isinstance(crs, rasterio.crs.CRS) and not crs):
+        return None
+    try:
+        return pyproj.CRS.from_user_input(crs)
+    except pyproj.exceptions.CRSError as error:
+        raise ValueError(f"Invalid CRS for a grid: {error}") from error
+
+
+def _parse_transform(transform) -> tuple[float, ...]:
+    values = tuple(float(value) for value in transform)
+    if len(values) == 9 and values[6:] == (0, 0, 1):
+        values = values[:6]
+    if len(values) != 6:
+        raise ValueError(
+            "transform must have six elements, or be a 3x3 affine matrix with "
+            f"last row (0, 0, 1), not {values}"
+        )
+    return values
 
 
 @dataclass(frozen=True)
@@ -35,12 +59,29 @@ class GridDefinition:
         | 0       y_scale y_offset |
         | 0       0       1        |
 
+    Attributes
+    ----------
+    crs : pyproj.CRS or None
+        Given as anything :meth:`pyproj.CRS.from_user_input` accepts, including
+        a rasterio CRS, and converted.
+    width, height : int
+        Number of columns and rows.
+    transform : tuple of float
+        The six numbers ``(a, b, c, d, e, f)``. Give these, or all nine numbers
+        of the matrix, such as an ``affine.Affine``.
+
+    Grids that are equal have the same hash, so can be used as dictionary keys.
     """
 
-    crs: str
+    # Equal CRSs can have different hashes, so leave the CRS out of the hash
+    crs: pyproj.CRS | None = field(hash=False)
     width: int
     height: int
-    transform: tuple[float]
+    transform: tuple[float, float, float, float, float, float]
+
+    def __post_init__(self):
+        object.__setattr__(self, "crs", _parse_crs(self.crs))
+        object.__setattr__(self, "transform", _parse_transform(self.transform))
 
     @classmethod
     def from_raster(cls, fname):
@@ -72,9 +113,7 @@ class GridDefinition:
         crs = dataset.crs
         width = dataset.width
         height = dataset.height
-        # trim transform to 6 - we expect the first two rows of 3x3 matrix
-        transform = tuple(dataset.transform)[:6]
-        return GridDefinition(crs, width, height, transform)
+        return GridDefinition(crs, width, height, dataset.transform)
 
     @classmethod
     def from_xarray(cls, data_array: xarray.Dataset | xarray.DataArray):
@@ -94,7 +133,7 @@ class GridDefinition:
                 "data_array.rio.crs is None; assign a CRS using DataArray.rio.write_crs"
             )
 
-        transform = tuple(data_array.rio.transform())[:6]
+        transform = data_array.rio.transform()
         width = int(data_array.rio.width)
         height = int(data_array.rio.height)
 

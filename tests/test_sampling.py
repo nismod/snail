@@ -477,3 +477,20 @@ def test_overlay_attributes_each_element_of_an_array_raster():
 
     assert "depth_epoch_2050_rp_1000" in result.columns
     assert result["depth_epoch_2050_rp_1000"].item() == _cube().values[1, 2, 1, 1]
+
+
+def test_raster_file_and_geozarr_array_share_a_grid(grid_raster):
+    path = grid_raster[0]
+    with rasterio.open(path) as dataset:
+        array = xr.DataArray(dataset.read(1), dims=("y", "x"))
+        array.attrs = {
+            "spatial:dimensions": ["y", "x"],
+            "spatial:shape": list(dataset.shape),
+            "spatial:transform": list(dataset.transform)[:6],
+            "proj:code": dataset.crs.to_string(),
+        }
+
+    with RasterSampler({"file": path, "array": array}) as sampler:
+        samples = sampler.sample([0, 1], [0, 1])
+
+    np.testing.assert_array_equal(samples["file"].values, samples["array"].values)

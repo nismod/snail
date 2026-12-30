@@ -1,6 +1,8 @@
 import os
 
+import pyproj
 import pytest
+from affine import Affine
 from rasterio.crs import CRS
 
 from snail.grid import GridDefinition
@@ -89,3 +91,50 @@ def test_grid_from_geozarr_attributes_rejects(change, error, message):
 
     with pytest.raises(error, match=message):
         GridDefinition.from_geozarr_attrs(attrs)
+
+
+TRANSFORM = (0.1, 0, -180, 0, -0.1, 90)
+
+
+def test_equal_grids_have_equal_hashes():
+    epsg = pyproj.CRS("EPSG:4326")
+    forms = [CRS.from_epsg(4326), epsg, CRS.from_epsg(4326).to_wkt(), epsg.to_wkt()]
+
+    grids = [GridDefinition(crs, 10, 5, TRANSFORM) for crs in forms]
+
+    assert all(grid == grids[0] for grid in grids)
+    assert len(set(grids)) == 1
+    assert GridDefinition("EPSG:3857", 10, 5, TRANSFORM) not in set(grids)
+
+
+@pytest.mark.parametrize("crs", ["EPSG:4326", CRS.from_epsg(4326), 4326])
+def test_grid_converts_crs_to_pyproj(crs):
+    grid = GridDefinition(crs, 10, 5, TRANSFORM)
+
+    assert isinstance(grid.crs, pyproj.CRS)
+    assert grid.crs.to_epsg() == 4326
+
+
+@pytest.mark.parametrize("crs", [None, CRS()])
+def test_grid_without_crs(crs):
+    assert GridDefinition(crs, 10, 5, TRANSFORM).crs is None
+
+
+def test_grid_rejects_invalid_crs():
+    with pytest.raises(ValueError, match="Invalid CRS"):
+        GridDefinition("not a crs", 10, 5, TRANSFORM)
+
+
+@pytest.mark.parametrize("transform", [list(TRANSFORM), Affine(*TRANSFORM)])
+def test_grid_converts_transform_to_six_floats(transform):
+    grid = GridDefinition(None, 10, 5, transform)
+
+    assert grid.transform == TRANSFORM
+    assert all(type(value) is float for value in grid.transform)
+    assert hash(grid) == hash(GridDefinition(None, 10, 5, TRANSFORM))
+
+
+@pytest.mark.parametrize("transform", [(1, 0, 0, 0, 1), (1, 0, 0, 0, 1, 0, 0, 1, 1)])
+def test_grid_rejects_invalid_transform(transform):
+    with pytest.raises(ValueError, match="six elements"):
+        GridDefinition(None, 10, 5, transform)

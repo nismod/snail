@@ -194,10 +194,7 @@ class _Splitter:
     def __init__(self, grids, batch_size, bounded=False):
         self.grids = grids
         self.bounded = bounded
-        self.grid_crs = [
-            None if grid.crs is None else pyproj.CRS.from_user_input(grid.crs)
-            for grid in grids
-        ]
+        self.grid_crs = [grid.crs for grid in grids]
         self.batch_size = batch_size
         self.reproject = _Reprojector()
 

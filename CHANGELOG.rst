@@ -80,6 +80,10 @@ These change results, compared with 0.6:
 - A piece's cell comes from the splitter, not the midpoint of its bounding box,
   so a piece lying exactly on a grid line may get a different cell.
 - GeoParquet covering columns, such as ``bbox``, are dropped from the splits.
+- :class:`~snail.grid.GridDefinition` converts its CRS to a :class:`pyproj.CRS`
+  and its transform to six floats, and raises ``ValueError`` if either is
+  invalid. Equal grids now have equal hashes, so a GeoTIFF and a GeoZarr array
+  on one grid can be sampled together, and are split along once.
 - :func:`snail.intersection.aggregate_values_to_grid` reads cell indices from
   ``cell_i_0`` and ``cell_j_0`` by default now; :func:`snail.split
   <snail.operations.split>` used to name them ``index_i`` and ``index_j``.
