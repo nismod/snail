@@ -60,6 +60,8 @@ Added
 - :meth:`GridDefinition.to_geozarr_attrs
   <snail.grid.GridDefinition.to_geozarr_attrs>` writes a grid as GeoZarr
   attributes, which can be saved as JSON and read with ``from_geozarr_attrs``.
+- :meth:`GridDefinition.cell_centres <snail.grid.GridDefinition.cell_centres>`
+  gives the coordinates of cell centres, for any affine transform.
 - Helper modules :mod:`snail.grid` (:class:`~snail.grid.GridDefinition`),
   :mod:`snail.rasters` (tables of rasters) and :mod:`snail.tensors` (raster
   value columns in Arrow).

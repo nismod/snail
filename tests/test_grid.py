@@ -1,10 +1,12 @@
 import json
 import os
 
+import numpy as np
 import pyproj
 import pytest
 from affine import Affine
 from rasterio.crs import CRS
+from rasterio.transform import xy
 
 from snail.grid import GridDefinition
 
@@ -215,3 +217,30 @@ def test_geozarr_bbox_of_rotated_grid():
 def test_geozarr_attributes_need_a_crs():
     with pytest.raises(ValueError, match="needs a CRS"):
         GridDefinition(None, 4, 3, TRANSFORM).to_geozarr_attrs()
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        TRANSFORM,
+        (1.7, 1.5, 5, 1, -2.6, 6),
+    ],
+)
+def test_cell_centres_match_rasterio(transform):
+    grid = GridDefinition("EPSG:4326", 10, 5, transform)
+    i, j = np.array([0, 9, 3]), np.array([0, 4, 2])
+
+    x, y = grid.cell_centres(i, j)
+
+    expected_x, expected_y = xy(Affine(*transform), j, i)
+    np.testing.assert_allclose(x, expected_x)
+    np.testing.assert_allclose(y, expected_y)
+
+
+def test_cell_centres_broadcast():
+    grid = GridDefinition(None, 4, 3, (1, 0, 0, 0, -1, 3))
+
+    x, y = grid.cell_centres(np.arange(4), 0)
+
+    assert np.broadcast_to(y, x.shape).tolist() == [2.5] * 4
+    assert x.tolist() == [0.5, 1.5, 2.5, 3.5]

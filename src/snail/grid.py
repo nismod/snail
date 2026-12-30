@@ -3,6 +3,7 @@
 import math
 from dataclasses import dataclass, field
 
+import numpy
 import pyproj
 import pyproj.exceptions
 import rasterio
@@ -118,6 +119,17 @@ class GridDefinition:
         # a, b, d and e give the cell size; c and f are the offsets
         cell = max(abs(value) for k in (0, 1, 3, 4) for value in pairs[k])
         return all(abs(p - q) <= rtol * max(cell, abs(p), abs(q)) for p, q in pairs)
+
+    def cell_centres(self, i, j) -> tuple[numpy.ndarray, numpy.ndarray]:
+        """Coordinates (x, y) of the centres of cells (i, j): columns i and rows j
+
+        ``i`` and ``j`` are numbers or arrays that broadcast together. Cells
+        are not checked against the grid's extent, so the -1 that marks a piece
+        outside the grid gives the centre of a cell just beyond its edge.
+        """
+        a, b, c, d, e, f = self.transform
+        i, j = numpy.asarray(i) + 0.5, numpy.asarray(j) + 0.5
+        return a * i + b * j + c, d * i + e * j + f
 
     @classmethod
     def from_raster(cls, fname):
