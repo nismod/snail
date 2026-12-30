@@ -10,6 +10,25 @@ import rasterio.crs
 import rioxarray  # noqa: F401  # register the xarray .rio accessor
 import xarray
 
+#: Metadata of the Zarr conventions followed by
+#: :meth:`GridDefinition.to_geozarr_attrs`, as they ask to be declared
+ZARR_CONVENTIONS = (
+    {
+        "uuid": "f17cb550-5864-4468-aeb7-f3180cfb622f",
+        "name": "proj",
+        "description": "Coordinate reference system information for geospatial data",
+        "schema_url": "https://raw.githubusercontent.com/zarr-conventions/proj/refs/tags/v0.1/schema.json",
+        "spec_url": "https://github.com/zarr-conventions/proj/blob/v0.1/README.md",
+    },
+    {
+        "uuid": "689b58e2-cf7b-45e0-9fff-9cfc0883d6b4",
+        "name": "spatial",
+        "description": "Spatial coordinate information",
+        "schema_url": "https://raw.githubusercontent.com/zarr-conventions/spatial/refs/tags/v0.1/schema.json",
+        "spec_url": "https://github.com/zarr-conventions/spatial/blob/v0.1/README.md",
+    },
+)
+
 
 def _parse_crs(crs) -> pyproj.CRS | None:
     # rasterio can represent a missing CRS as an empty one
@@ -195,6 +214,46 @@ class GridDefinition:
         else:
             raise KeyError("One of proj:wkt2, proj:code or proj:projjson is required")
         return cls(crs=crs, width=width, height=height, transform=transform)
+
+    def to_geozarr_attrs(self, dimensions: tuple[str, str] = ("y", "x")) -> dict:
+        """GeoZarr attributes for this grid, the inverse of :meth:`from_geozarr_attrs`
+
+        The attributes can be written as JSON, or set on a Zarr group or array,
+        or an xarray object. The CRS is written as ``proj:wkt2``, and also as
+        ``proj:code`` if it has an authority code.
+
+        Parameters
+        ----------
+        dimensions
+            Names of the row and column dimensions, in that order.
+
+        Raises
+        ------
+        ValueError
+            If the grid has no CRS, which the attributes require.
+        """
+        if self.crs is None:
+            raise ValueError("A grid needs a CRS to be written as GeoZarr attributes")
+        y_dim, x_dim = dimensions
+        a, b, c, d, e, f = self.transform
+        corners = [(i, j) for i in (0, self.width) for j in (0, self.height)]
+        xs = [a * i + b * j + c for i, j in corners]
+        ys = [d * i + e * j + f for i, j in corners]
+        attrs = {
+            "zarr_conventions": [dict(entry) for entry in ZARR_CONVENTIONS],
+            "spatial:dimensions": [y_dim, x_dim],
+            "spatial:shape": [int(self.height), int(self.width)],
+            "spatial:transform": list(self.transform),
+            "spatial:transform_type": "affine",
+            "spatial:bbox": [min(xs), min(ys), max(xs), max(ys)],
+            "spatial:registration": "pixel",
+            "proj:wkt2": self.crs.to_wkt(),
+        }
+        authority = self.crs.to_authority()
+        # The code can be of a similar CRS: write it only if it is the same one
+        if authority and pyproj.CRS.from_authority(*authority) == self.crs:
+            attrs["proj:code"] = ":".join(authority)
+        return attrs
 
     @classmethod
     def from_extent(

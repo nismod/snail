@@ -1,3 +1,4 @@
+import json
 import os
 
 import pyproj
@@ -174,3 +175,43 @@ def test_grids_match_only_with_equal_crs_and_shape():
     assert not grid.matches(GridDefinition(None, 10, 5, TRANSFORM))
     assert not grid.matches(GridDefinition("EPSG:4326", 11, 5, TRANSFORM))
     assert not grid.matches(GridDefinition("EPSG:4326", 10, 6, TRANSFORM))
+
+
+@pytest.mark.parametrize(
+    ("crs", "code"),
+    [
+        ("EPSG:4326", "EPSG:4326"),
+        (CRS.from_epsg(32740), "EPSG:32740"),
+        ("+proj=laea +lat_0=-20 +lon_0=57 +datum=WGS84", None),
+    ],
+)
+def test_geozarr_attributes_round_trip_through_json(crs, code):
+    grid = GridDefinition(crs, 10, 5, (1 / 3, 0, -180.1, 0, -1 / 7, 90))
+
+    attrs = json.loads(json.dumps(grid.to_geozarr_attrs()))
+
+    assert GridDefinition.from_geozarr_attrs(attrs) == grid
+    assert attrs.get("proj:code") == code
+
+
+def test_geozarr_attributes_describe_the_grid():
+    grid = GridDefinition("EPSG:4326", 4, 3, (1, 0, 10, 0, -2, 6))
+
+    attrs = grid.to_geozarr_attrs(dimensions=("lat", "lon"))
+
+    assert attrs["spatial:dimensions"] == ["lat", "lon"]
+    assert attrs["spatial:shape"] == [3, 4]
+    assert attrs["spatial:transform"] == [1, 0, 10, 0, -2, 6]
+    assert attrs["spatial:bbox"] == [10, 0, 14, 6]
+    assert {entry["name"] for entry in attrs["zarr_conventions"]} == {"proj", "spatial"}
+
+
+def test_geozarr_bbox_of_rotated_grid():
+    grid = GridDefinition("EPSG:4326", 4, 3, (0, 1, 0, 1, 0, 0))  # rows and x swap
+
+    assert grid.to_geozarr_attrs()["spatial:bbox"] == [0, 0, 3, 4]
+
+
+def test_geozarr_attributes_need_a_crs():
+    with pytest.raises(ValueError, match="needs a CRS"):
+        GridDefinition(None, 4, 3, TRANSFORM).to_geozarr_attrs()

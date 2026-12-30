@@ -57,6 +57,9 @@ Added
 - :meth:`GridDefinition.matches <snail.grid.GridDefinition.matches>` compares
   grids, allowing for rounding in their transforms. Rasters on matching grids
   can be sampled together, and features are split once for all of them.
+- :meth:`GridDefinition.to_geozarr_attrs
+  <snail.grid.GridDefinition.to_geozarr_attrs>` writes a grid as GeoZarr
+  attributes, which can be saved as JSON and read with ``from_geozarr_attrs``.
 - Helper modules :mod:`snail.grid` (:class:`~snail.grid.GridDefinition`),
   :mod:`snail.rasters` (tables of rasters) and :mod:`snail.tensors` (raster
   value columns in Arrow).
