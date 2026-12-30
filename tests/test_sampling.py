@@ -494,3 +494,23 @@ def test_raster_file_and_geozarr_array_share_a_grid(grid_raster):
         samples = sampler.sample([0, 1], [0, 1])
 
     np.testing.assert_array_equal(samples["file"].values, samples["array"].values)
+
+
+def test_rasters_with_rounding_differences_share_a_grid(tmp_path):
+    data = np.arange(64 * 64, dtype=np.float32).reshape(1, 64, 64)
+    first = _write(
+        tmp_path / "first.tif", data, transform=from_origin(5, 1, 0.01, 0.01)
+    )
+    second = _write(
+        tmp_path / "second.tif", data, transform=from_origin(5 + 1e-12, 1, 0.01, 0.01)
+    )
+    grid = GridDefinition.from_raster(first)
+    assert grid != GridDefinition.from_raster(second)
+
+    with RasterSampler([first, second]) as sampler:
+        assert sampler.grid == grid
+
+    points = gpd.GeoDataFrame(geometry=[Point(5.005, 0.995)], crs="EPSG:4326")
+    pieces = overlay(points, [first, second])
+    assert "cell_i_0" in pieces.columns and "cell_i_1" not in pieces.columns
+    assert pieces[["first", "second"]].to_numpy().tolist() == [[0, 0]]

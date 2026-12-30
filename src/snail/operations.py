@@ -181,7 +181,7 @@ def overlay(
     threads = default_threads() if threads is None else threads
 
     # one sampler per distinct grid, numbered in order of first appearance
-    by_grid = {}
+    grids, grouped = [], []
     for source in describe_rasters(normalise_rasters(rasters, bands)):
         if source.grid is None:
             raise ValueError(
@@ -189,7 +189,13 @@ def overlay(
                 "transform, as x and y coordinates or GeoZarr spatial: "
                 "attributes, and a CRS"
             )
-        by_grid.setdefault(source.grid, DescribedRasters()).append(source)
+        for grid, sources in zip(grids, grouped, strict=True):
+            if source.grid.matches(grid):
+                sources.append(source)
+                break
+        else:
+            grids.append(source.grid)
+            grouped.append(DescribedRasters([source]))
     samplers = {
         index_columns(index_prefix, grid_number): RasterSampler(
             sources,
@@ -197,13 +203,13 @@ def overlay(
             max_raster_memory_mb=max_raster_memory_mb,
             nodata=nodata,
         )
-        for grid_number, sources in enumerate(by_grid.values())
+        for grid_number, sources in enumerate(grouped)
     }
 
     def stage(source):
         splits = split_stream(
             source,
-            by_grid.keys(),
+            grids,
             index_prefix=index_prefix,
             split_batch_size=batch_size,
         )

@@ -54,6 +54,9 @@ Added
   within a grid's extent.
 - :mod:`snail.operations` holds :func:`~snail.operations.split` and
   :func:`~snail.operations.overlay`.
+- :meth:`GridDefinition.matches <snail.grid.GridDefinition.matches>` compares
+  grids, allowing for rounding in their transforms. Rasters on matching grids
+  can be sampled together, and features are split once for all of them.
 - Helper modules :mod:`snail.grid` (:class:`~snail.grid.GridDefinition`),
   :mod:`snail.rasters` (tables of rasters) and :mod:`snail.tensors` (raster
   value columns in Arrow).

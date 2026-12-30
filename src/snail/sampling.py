@@ -106,7 +106,8 @@ class RasterSampler:
         dataset name), an open rasterio dataset, an xarray DataArray
         (in memory, lazily loaded, or backed by dask or Zarr), or a numpy or
         dask array whose last two axes are rows and columns. All must share
-        one grid.
+        one grid (see :meth:`GridDefinition.matches
+        <snail.grid.GridDefinition.matches>`).
     bands
         Labels of the bands to read from every raster, along its ``band``
         dimension: band numbers for a rasterio raster (default: all bands, or
@@ -147,8 +148,8 @@ class RasterSampler:
             self.sources = list(rasters)
         else:
             self.sources = describe_rasters(normalise_rasters(rasters, bands))
-        grids = {source.grid for source in self.sources if source.grid is not None}
-        if len(grids) > 1:
+        grids = [source.grid for source in self.sources if source.grid is not None]
+        if not all(grid.matches(grids[0]) for grid in grids):
             raise ValueError(
                 "Rasters sampled together must share one grid; sample rasters "
                 "on different grids with one RasterSampler each"
@@ -156,7 +157,7 @@ class RasterSampler:
         shapes = {(source.width, source.height) for source in self.sources}
         if len(shapes) > 1:
             raise ValueError("Rasters sampled together must have the same shape")
-        self.grid = grids.pop() if grids else None
+        self.grid = grids[0] if grids else None
         self.width = self.sources[0].width
         self.height = self.sources[0].height
         self.threads = threads

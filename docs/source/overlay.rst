@@ -81,7 +81,8 @@ For example::
     )
 
 Features are split along each distinct grid once, so rasters that share a grid
-don't require repeated work.
+don't require repeated work. Grids that differ only by rounding in their
+transforms count as one.
 
 A DataArray's grid comes from its GeoZarr ``spatial:`` and ``proj:`` attributes
 if it has them, or else from its x and y coordinates and CRS.

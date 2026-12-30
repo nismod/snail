@@ -138,3 +138,39 @@ def test_grid_converts_transform_to_six_floats(transform):
 def test_grid_rejects_invalid_transform(transform):
     with pytest.raises(ValueError, match="six elements"):
         GridDefinition(None, 10, 5, transform)
+
+
+def _shift(index, amount):
+    transform = list(TRANSFORM)
+    transform[index] += amount
+    return GridDefinition("EPSG:4326", 10, 5, transform)
+
+
+@pytest.mark.parametrize(
+    ("index", "amount", "expected"),
+    [
+        (0, 0.5e-10, True),  # cell width 0.1: relative to itself
+        (0, 2e-10, False),
+        (1, 0.5e-10, True),  # zero rotation: relative to the cell size
+        (1, 2e-10, False),
+        (2, 1e-7, True),  # offset -180: relative to itself
+        (2, 3e-7, False),
+    ],
+)
+def test_grids_match_within_relative_tolerance(index, amount, expected):
+    grid = GridDefinition("EPSG:4326", 10, 5, TRANSFORM)
+    other = _shift(index, amount)
+
+    assert grid != other
+    assert grid.matches(other) is expected
+    assert other.matches(grid) is expected
+
+
+def test_grids_match_only_with_equal_crs_and_shape():
+    grid = GridDefinition("EPSG:4326", 10, 5, TRANSFORM)
+
+    assert grid.matches(GridDefinition(CRS.from_epsg(4326), 10, 5, TRANSFORM))
+    assert not grid.matches(GridDefinition("EPSG:3857", 10, 5, TRANSFORM))
+    assert not grid.matches(GridDefinition(None, 10, 5, TRANSFORM))
+    assert not grid.matches(GridDefinition("EPSG:4326", 11, 5, TRANSFORM))
+    assert not grid.matches(GridDefinition("EPSG:4326", 10, 6, TRANSFORM))

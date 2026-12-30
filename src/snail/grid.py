@@ -83,6 +83,23 @@ class GridDefinition:
         object.__setattr__(self, "crs", _parse_crs(self.crs))
         object.__setattr__(self, "transform", _parse_transform(self.transform))
 
+    def matches(self, other: "GridDefinition", rtol: float = 1e-9) -> bool:
+        """Whether two grids are the same, allowing for rounding in the transform
+
+        The CRS, width and height must be equal. Each number in the transform
+        may differ by up to ``rtol`` times the larger of its own size and the
+        cell size, so that files whose transforms differ only in the last
+        digits match. ``==`` compares the transforms exactly.
+        """
+        if (self.width, self.height) != (other.width, other.height):
+            return False
+        if self.crs != other.crs:
+            return False
+        pairs = list(zip(self.transform, other.transform, strict=True))
+        # a, b, d and e give the cell size; c and f are the offsets
+        cell = max(abs(value) for k in (0, 1, 3, 4) for value in pairs[k])
+        return all(abs(p - q) <= rtol * max(cell, abs(p), abs(q)) for p, q in pairs)
+
     @classmethod
     def from_raster(cls, fname):
         """GridDefinition for a raster file (readable by rasterio)"""
