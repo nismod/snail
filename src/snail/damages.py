@@ -430,6 +430,12 @@ _ReturnPeriods = Annotated[
     Field(min_length=1),
     AfterValidator(_unique_array),
 ]
+_Probabilities = Annotated[
+    list[Annotated[float, Field(gt=0, lt=1)]],
+    BeforeValidator(_tolist),
+    Field(min_length=1),
+    AfterValidator(_unique_array),
+]
 _validate = validate_call(
     config=ConfigDict(arbitrary_types_allowed=True, validate_default=True)
 )
@@ -1402,3 +1408,186 @@ def expected_annual_damage(
     return xarray.dot(
         damage.drop_vars("return_period"), xarray.DataArray(weights, dims=dim), dim=dim
     )
+
+
+@_validate
+def summarise_event_set(
+    damage: xarray.DataArray,
+    *,
+    event_dim: Hashable = "event",
+    n_years: Annotated[float, Field(gt=0, allow_inf_nan=False)],
+    probabilities: _Probabilities,
+    event_year: xarray.DataArray | None = None,
+    sample_dim: Hashable = "sample",
+    quantiles: _Quantiles | None = None,
+) -> xarray.Dataset:
+    """Calculate EAD and exceedance curves from a simulated event set.
+
+    Use this for a set of events simulated over many years, and
+    :func:`expected_annual_damage` for hazard maps at a few return periods.
+
+    Everything is calculated within each sample, and quantiles are taken last.
+    So sum damage to the groups of interest before calling this function: a
+    quantile of a group's EAD or exceedance is not the sum of its members'
+    quantiles.
+
+    Parameters
+    ----------
+    damage : xarray.DataArray
+        Non-negative damage in each event, with unique event labels as the
+        coordinate of ``event_dim``. Any other dimensions, such as samples and
+        groups, are kept. Events which cause no damage can be left out.
+    event_dim : hashable, default "event"
+        Dimension of the events.
+    n_years : float
+        Number of years the event set represents, including those with no
+        events.
+    probabilities : Sequence[float]
+        Unique annual exceedance probabilities, between 0 and 1.
+    event_year : xarray.DataArray, optional
+        Simulated year of each event, with event labels as the coordinate of
+        ``event_dim``. Events are matched to ``damage`` by label. All events
+        with the same year must belong to one simulated timeline: if parts of
+        an event set, such as regions, were simulated independently, summarise
+        each part separately. Without this, ``aggregate_exceedance`` is not
+        calculated.
+    sample_dim : hashable, default "sample"
+        Dimension of the samples, needed only with ``quantiles``.
+    quantiles : Sequence[float], optional
+        Quantiles in [0, 1] to take over samples. By default, keep the samples.
+
+    Returns
+    -------
+    xarray.Dataset
+        - ``ead``, expected annual damage: total damage divided by ``n_years``
+        - ``occurrence_exceedance``, the damage which the largest single event
+          in a year equals or exceeds with each probability
+        - ``aggregate_exceedance``, the damage which the total over a year
+          equals or exceeds with each probability
+
+        Exceedances have a ``probability`` dimension, with ``return_period``
+        (``1 / probability``) as another coordinate. With ``quantiles``, all
+        have a ``quantile`` dimension in place of ``sample_dim``. If damage is
+        NaN in any event, all results for that sample and group are NaN.
+
+    Raises
+    ------
+    ValueError
+        If an event has no year, if the events have more distinct years than
+        ``n_years``, or if a probability is too small to estimate from
+        ``n_years``. Negative or infinite damage is rejected now if in memory,
+        otherwise when computed.
+
+    Notes
+    -----
+    Exceedances are ranked values, not interpolated. The k-th largest annual
+    total, counting years without damage as zero, has probability
+    ``k / n_years``. The k-th largest event occurs ``k / n_years`` times a
+    year, so with independent events, the probability of at least one as large
+    in a year is ``1 - exp(-k / n_years)``. Where a probability falls between
+    two ranks, the result is the larger damage.
+    """
+    if event_dim not in damage.dims:
+        raise ValueError(f"damage must have dimension {event_dim}")
+    events = _event_index(damage, event_dim, "damage")
+    if damage.chunks:
+        damage = damage.chunk({event_dim: -1})  # to rank over all events
+    damage = xarray.apply_ufunc(
+        partial(_checked, name="damage", allow_nan=True),
+        damage.drop_vars(damage[event_dim].coords),
+        dask="parallelized",
+        output_dtypes=[damage.dtype],
+    )
+
+    occurrence_ranks = _exceedance_ranks(-numpy.log1p(-probabilities), n_years)
+    result = {
+        "ead": damage.sum(event_dim, skipna=False) / n_years,
+        "occurrence_exceedance": _ranked_damage(damage, occurrence_ranks, event_dim),
+    }
+    if event_year is not None:
+        years = _event_years(event_year, events, event_dim, n_years)
+        result["aggregate_exceedance"] = _ranked_damage(
+            damage, _exceedance_ranks(probabilities, n_years), event_dim, years
+        )
+    result = xarray.Dataset(result).assign_coords(
+        probability=probabilities, return_period=("probability", 1 / probabilities)
+    )
+    return (
+        result
+        if quantiles is None
+        else summarise_samples(result, quantiles, sample_dim)
+    )
+
+
+def _event_index(array, event_dim, name):
+    if event_dim not in array.indexes:
+        raise ValueError(f"{name} must have event labels as the {event_dim} coordinate")
+    events = array.indexes[event_dim]
+    if not events.is_unique:
+        raise ValueError(f"{name} must have unique {event_dim} labels")
+    return events
+
+
+def _event_years(event_year, events, event_dim, n_years):
+    """An integer code for the year of each of ``events``."""
+    if event_year.dims != (event_dim,):
+        raise ValueError(f"event_year must have the single dimension {event_dim}")
+    position = _event_index(event_year, event_dim, "event_year").get_indexer(events)
+    codes, years = pandas.factorize(event_year.values)  # -1 where missing
+    if len(years) > n_years:
+        raise ValueError(
+            f"event_year has {len(years)} distinct years, more than n_years={n_years:g}"
+        )
+    unknown = position < 0
+    unknown[~unknown] = codes[position[~unknown]] < 0
+    if unknown.any():
+        raise ValueError(
+            f"{unknown.sum()} events in damage have no year in event_year, "
+            f"including {events[unknown][0]!r}"
+        )
+    return codes[position]
+
+
+def _exceedance_ranks(frequency, n_years):
+    """Rank, from 1 for the largest, of values exceeded at an annual frequency."""
+    # Allow for rounding just below a whole rank
+    ranks = numpy.floor(frequency * n_years + 1e-9).astype(int)
+    if (ranks < 1).any():
+        raise ValueError(
+            f"probabilities must be at least about 1 / n_years ({1 / n_years:g}): "
+            "rarer damage cannot be estimated from the event set"
+        )
+    return ranks
+
+
+def _ranked_damage(damage, ranks, event_dim, years=None):
+    return xarray.apply_ufunc(
+        _largest,
+        damage,
+        input_core_dims=[[event_dim]],
+        output_core_dims=[["probability"]],
+        kwargs={"ranks": ranks, "groups": years},
+        dask="parallelized",
+        output_dtypes=[float],
+        dask_gufunc_kwargs={"output_sizes": {"probability": len(ranks)}},
+    )
+
+
+def _largest(values, ranks, groups=None):
+    """The values at each rank, largest first, over the last axis: (..., e) ->
+    (..., r). Zero beyond the last value, and all NaN if any value is NaN.
+    With ``groups``, an integer for each value, rank the total of each group."""
+    if groups is None or not len(groups):
+        ranked = values.astype(float)
+    else:
+        order = numpy.argsort(groups, kind="stable")
+        starts = numpy.flatnonzero(numpy.diff(groups[order], prepend=-1))
+        ranked = numpy.add.reduceat(values[..., order].astype(float), starts, axis=-1)
+    ranked.sort(axis=-1)  # NaN sorts last
+    n = ranked.shape[-1]
+    result = numpy.zeros((*ranked.shape[:-1], len(ranks)))
+    present = ranks <= n
+    result[..., present] = ranked[..., n - ranks[present]]
+    if n:
+        result[numpy.isnan(ranked[..., -1])] = numpy.nan
+    return result

@@ -18,6 +18,9 @@ Added
   asset, group and total damages from the same samples and skips splits
   with known zero damage before sampling. The damage API also supports
   grouped models, layer namespaces and optional NaN propagation.
+- :func:`snail.damages.summarise_event_set` calculates expected annual damage,
+  and occurrence and aggregate exceedance, from damage in a simulated event
+  set, sample by sample, then optionally takes quantiles.
 - :mod:`snail.measurement` measures geometry length and area, calculates
   each split's share of its asset, and checks conservation of split measures.
   :func:`snail.measurement.whole_features` keeps each feature together for
