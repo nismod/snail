@@ -256,12 +256,15 @@ def test_geodesic_measures_match_pyproj_for_each_geometry():
             "LINESTRING Z (0 0 5, 1 1 9)",
         ]
     )
-    expected_length, expected_area = [], []
-    for geometry in geometries:
-        area, perimeter = WGS84_GEOD.geometry_area_perimeter(geometry)
-        is_line = "LineString" in geometry.geom_type
-        expected_length.append(perimeter if is_line else 0)
-        expected_area.append(0 if is_line else area)
+    is_line = ["LineString" in geometry.geom_type for geometry in geometries]
+    expected_length = [
+        WGS84_GEOD.geometry_length(geometry) if line else 0
+        for geometry, line in zip(geometries, is_line, strict=True)
+    ]
+    expected_area = [
+        0 if line else WGS84_GEOD.geometry_area_perimeter(geometry)[0]
+        for geometry, line in zip(geometries, is_line, strict=True)
+    ]
 
     length, area = geodesic_measures(geopandas.GeoSeries(geometries, crs="EPSG:4326"))
 
