@@ -1,11 +1,19 @@
 """Test expected annual damage and exceedance from simulated event sets"""
 
 import numpy
+import pandas
 import pytest
 import xarray
 from numpy.testing import assert_allclose, assert_array_equal
 
-from snail.damages import summarise_event_set, summarise_samples
+from snail.damages import (
+    DamageModel,
+    PiecewiseLinearDamageCurve,
+    sample_direct_damages,
+    sum_by_asset,
+    summarise_event_set,
+    summarise_samples,
+)
 
 EVENTS = ["a", "b", "c", "d"]
 
@@ -186,3 +194,74 @@ def test_event_set_rejects_negative_damage(damage):
         summarise_event_set(-damage, **options)
     with pytest.raises(ValueError, match="non-negative"):
         summarise_event_set(-damage.chunk(), **options).compute()
+
+
+def test_wet_pairs_match_a_dense_array_of_events():
+    # The pattern documented in docs/source/api/snail.damages.rst
+    rng = numpy.random.default_rng(0)
+    n_split, n_event = 30, 40
+    depth = rng.uniform(0, 3, (n_split, n_event))
+    depth[rng.random(depth.shape) > 0.1] = 0
+    asset_id = numpy.repeat(numpy.arange(n_split // 3), 3)
+    length = rng.random(n_split)
+    curves = {
+        name: PiecewiseLinearDamageCurve(
+            pandas.DataFrame({"intensity": [0.0, 1.0, 3.0], "damage": damage})
+        )
+        for name, damage in {"a": [0, 0.3, 1.0], "b": [0, 0.5, 0.8]}.items()
+    }
+    model = DamageModel(
+        curves=curves,
+        curve_weights={"a": 1, "b": 2},
+        cost_mean=10,
+        cost_systemic_cv=0.2,
+        cost_asset_cv=0.2,
+        hazard_cv=0.2,
+        eta_sd=0.2,
+    )
+    options = {"n_samples": 20, "seed": 42, "key_namespace": "roads"}
+    dense = sample_direct_damages(
+        xarray.Dataset(
+            {
+                "intensity": (("split", "event_id"), depth),
+                "quantity": ("split", length),
+            },
+            coords={"asset_id": ("split", asset_id), "event_id": range(n_event)},
+        ),
+        model,
+        event_dim="event_id",
+        **options,
+    ).damage_cost.sum("split")
+
+    split, event = numpy.nonzero(depth)
+    pairs = sample_direct_damages(
+        xarray.Dataset(
+            {
+                "intensity": (("split", "event"), depth[split, event][:, None]),
+                "quantity": ("split", length[split]),
+            },
+            coords={
+                "asset_id": ("split", asset_id[split]),
+                "event_id": ("split", event),
+            },
+        ),
+        model,
+        **options,
+    )
+    by_event = sum_by_asset(pairs.damage_cost.isel(event=0), "event_id")
+
+    dry = numpy.setdiff1d(numpy.arange(n_event), by_event.event_id)
+    assert (dense.sel(event_id=dry) == 0).all()
+    summaries = [
+        summarise_event_set(
+            damage,
+            event_dim="event_id",
+            n_years=100,
+            probabilities=[0.02, 0.1, 0.3],
+            event_year=xarray.DataArray(
+                numpy.arange(n_event) // 2, coords={"event_id": range(n_event)}
+            ),
+        )
+        for damage in (dense, by_event)
+    ]
+    xarray.testing.assert_allclose(*summaries, rtol=1e-12)
