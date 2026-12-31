@@ -304,6 +304,10 @@ them, in place of rasters::
 Make a grid with :meth:`~snail.grid.GridDefinition.from_extent`, from a rasterio
 dataset or a DataArray, or from its CRS, shape and affine transform.
 
+The time to split depends on the features and the cells they cross, not on the
+size of the grid. There is no need to cut a continental grid down to a window
+around the features, and cell indices are always those of the whole grid.
+
 Pass ``bounded=True`` to cut lines only within the grid's extent, leaving any
 part outside it whole.
 

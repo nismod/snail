@@ -3,10 +3,12 @@ import numpy
 import pandas
 import pyarrow
 import pytest
+import shapely
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.geometry.polygon import orient
 
 from snail.measurement import (
+    WGS84_GEOD,
     asset_measures,
     asset_totals,
     conservation_mismatches,
@@ -236,3 +238,38 @@ def test_measures_need_crs():
         measure_geometries(geometry)
     with pytest.raises(ValueError, match="CRS"):
         geodesic_measures(geometry)
+
+
+def test_geodesic_measures_match_pyproj_for_each_geometry():
+    # exteriors counter-clockwise and holes clockwise, as pyproj expects
+    geometries = shapely.from_wkt(
+        [
+            "LINESTRING (0 0, 1 0, 1 1)",
+            "MULTILINESTRING ((0 0, 1 0), (5 5, 6 5))",  # the gap is not measured
+            "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0), (1 1, 1 2, 2 2, 2 1, 1 1))",
+            "LINESTRING (179.9 0, -179.9 0)",
+            "POLYGON ((179 0, -179 0, -179 1, 179 1, 179 0))",
+            "LINESTRING EMPTY",
+            "POINT (1 1)",
+            "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)), ((5 5, 9 5, 9 9, 5 5)))",
+            "POLYGON EMPTY",
+            "LINESTRING Z (0 0 5, 1 1 9)",
+        ]
+    )
+    expected_length, expected_area = [], []
+    for geometry in geometries:
+        area, perimeter = WGS84_GEOD.geometry_area_perimeter(geometry)
+        is_line = "LineString" in geometry.geom_type
+        expected_length.append(perimeter if is_line else 0)
+        expected_area.append(0 if is_line else area)
+
+    length, area = geodesic_measures(geopandas.GeoSeries(geometries, crs="EPSG:4326"))
+
+    numpy.testing.assert_allclose(length, expected_length, rtol=1e-12)
+    numpy.testing.assert_allclose(area, expected_area, rtol=1e-12)
+
+
+def test_geodesic_measures_of_no_geometries():
+    length, area = geodesic_measures(geopandas.GeoSeries([], crs="EPSG:4326"))
+
+    assert length.shape == area.shape == (0,)

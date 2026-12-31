@@ -79,11 +79,36 @@ def geodesic_measures(geometry: gpd.GeoSeries) -> tuple[np.ndarray, np.ndarray]:
     )
     length = np.zeros(len(lonlat))
     area = np.zeros(len(lonlat))
-    for k in np.flatnonzero(kind == "line"):
-        length[k] = WGS84_GEOD.geometry_length(lonlat[k])
-    for k in np.flatnonzero(kind == "polygon"):
-        area[k] = abs(WGS84_GEOD.geometry_area_perimeter(lonlat[k])[0])
+    is_line, is_polygon = kind == "line", kind == "polygon"
+    length[is_line] = _geodesic_lengths(lonlat[is_line])
+    area[is_polygon] = _geodesic_areas(lonlat[is_polygon])
     return length, area
+
+
+def _geodesic_lengths(lines: np.ndarray) -> np.ndarray:
+    """Length of each line, from the geodesics between consecutive vertices."""
+    # Measure parts, so as not to join the end of one to the start of the next
+    parts, line = shapely.get_parts(lines, return_index=True)
+    vertices, part = shapely.get_coordinates(parts, return_index=True)
+    start = np.flatnonzero(part[:-1] == part[1:])
+    _, _, distance = WGS84_GEOD.inv(*vertices[start].T, *vertices[start + 1].T)
+    return np.bincount(line[part[start]], weights=distance, minlength=len(lines))
+
+
+def _geodesic_areas(polygons: np.ndarray) -> np.ndarray:
+    """Area of each polygon, whose rings must be oriented consistently."""
+    # pyproj measures one ring at a time: extract all coordinates at once first
+    parts, polygon = shapely.get_parts(polygons, return_index=True)
+    rings, part = shapely.get_rings(parts, return_index=True)
+    vertices, ring = shapely.get_coordinates(rings, return_index=True)
+    ends = np.cumsum(np.bincount(ring, minlength=len(rings)))
+    x, y = vertices.T.copy()
+    ring_area = np.zeros(len(rings))
+    start = 0
+    for k, end in enumerate(ends):
+        ring_area[k], _ = WGS84_GEOD.polygon_area_perimeter(x[start:end], y[start:end])
+        start = end
+    return abs(np.bincount(polygon[part], weights=ring_area, minlength=len(polygons)))
 
 
 def measure_splits(
